@@ -52,6 +52,7 @@ const row = (code, extra = {}) => ({
   created_at: "2026-12-30T00:00:00.000Z",
   last_drawn_at: null,
   status: "active",
+  expires_at: "2999-01-01T00:00:00.000Z",
   ...extra,
 });
 
@@ -75,11 +76,12 @@ check("pickCode 领取次数相同时优先最久没被抽到的码", () => {
 
 check("pickCode 排除用完、失效和失败过多的码", () => {
   assert.equal(isDrawable(row("AAAAAA", { remaining: 0 })), false);
-  assert.equal(isDrawable(row("AAAAAA", { failed: 2 })), false);
+  assert.equal(isDrawable(row("AAAAAA", { failed: 3 })), false);
+  assert.equal(isDrawable(row("AAAAAA", { expires_at: "2020-01-01T00:00:00.000Z" })), false);
   assert.equal(isDrawable(row("AAAAAA", { status: "disabled" })), false);
   const picked = pickCode([
     row("AAAAAA", { remaining: 0 }),
-    row("BBBBBB", { failed: 2 }),
+    row("BBBBBB", { failed: 3 }),
     row("CCCCCC", { claimed: 9 }),
   ]);
   assert.equal(picked.code, "CCCCCC");
@@ -96,14 +98,18 @@ check("applyReport worked 扣减剩余次数且不低于 0", () => {
   assert.equal(again.remaining, 0);
 });
 
-check("applyReport failed 累计两次后停用", () => {
-  const once = applyReport(row("AAAAAA"), "failed");
-  assert.equal(once.failed, 1);
-  assert.equal(once.status, "active");
-  const twice = applyReport(once, "failed");
-  assert.equal(twice.failed, 2);
-  assert.equal(twice.status, "disabled");
-  assert.equal(isDrawable(twice), false);
+check("applyReport failed 累计三次后停用", () => {
+  let cur = row("AAAAAA");
+  cur = applyReport(cur, "failed");
+  assert.equal(cur.failed, 1);
+  assert.equal(cur.status, "active");
+  cur = applyReport(cur, "failed");
+  assert.equal(cur.failed, 2);
+  assert.equal(cur.status, "active");
+  cur = applyReport(cur, "failed");
+  assert.equal(cur.failed, 3);
+  assert.equal(cur.status, "disabled");
+  assert.equal(isDrawable(cur), false);
 });
 
 check("checkRateLimit 窗口内计数、超限拒绝、过期重置", () => {
@@ -152,6 +158,8 @@ class MockD1 {
             total_remaining: rows
               .filter((r) => r.status === "active")
               .reduce((sum, r) => sum + r.remaining, 0),
+            invalid_codes: rows.filter((r) => ["expired", "disabled", "exhausted"].includes(r.status)).length,
+            expired_codes: rows.filter((r) => r.status === "expired").length,
             total_claimed: rows.reduce((sum, r) => sum + r.claimed, 0),
             total_worked: rows.reduce((sum, r) => sum + r.worked, 0),
             total_failed: rows.reduce((sum, r) => sum + r.failed, 0),
@@ -167,7 +175,25 @@ class MockD1 {
         }
         throw new Error(`MockD1 未处理的查询: ${sql}`);
       },
+      async all() {
+        if (sql.includes("status IN ('expired', 'disabled', 'exhausted')")) {
+          return {
+            results: [...db.codes.values()]
+              .filter((r) => ["expired", "disabled", "exhausted"].includes(r.status))
+              .map((r) => ({ ...r })),
+          };
+        }
+        throw new Error(`MockD1 未处理的列表查询: ${sql}`);
+      },
       async run() {
+        if (sql.includes("SET status = 'expired'")) {
+          for (const r of db.codes.values()) {
+            if (r.status === "active" && r.expires_at && r.expires_at <= args[0]) {
+              r.status = "expired";
+            }
+          }
+          return { success: true };
+        }
         if (sql.includes("INSERT INTO rate_limits")) {
           db.rateLimits.set(`${args[0]}:${args[1]}`, {
             ip_hash: args[0],
@@ -178,14 +204,15 @@ class MockD1 {
           return { success: true };
         }
         if (sql.includes("INSERT INTO codes")) {
-          const [code, remaining, createdAt] = args;
+          const [code, remaining, createdAt, expiresAt] = args;
           const existing = db.codes.get(code);
           if (existing) {
             existing.remaining = remaining;
             existing.failed = 0;
             existing.status = "active";
+            existing.expires_at = expiresAt;
           } else {
-            db.codes.set(code, row(code, { remaining, created_at: createdAt }));
+            db.codes.set(code, row(code, { remaining, created_at: createdAt, expires_at: expiresAt }));
           }
           return { success: true };
         }
@@ -269,7 +296,7 @@ await checkAsync("接口：轮换抽码，被领取最少的优先", async () =>
   assert.deepEqual(new Set(drawn), new Set(["AAAAAA", "BBBBBB", "CCCCCC"]));
 });
 
-await checkAsync("接口：worked 扣次数，failed 两次后不再抽到", async () => {
+await checkAsync("接口：worked 扣次数，failed 三次后不再抽到", async () => {
   const env = makeEnv();
   await worker.fetch(postJson("/api/submit", { code: "AAAAAA", remaining: 1 }), env);
   await worker.fetch(postJson("/api/submit", { code: "BBBBBB", remaining: 3 }), env);
@@ -283,12 +310,13 @@ await checkAsync("接口：worked 扣次数，failed 两次后不再抽到", asy
   assert.equal(data.status, "exhausted");
 
   await worker.fetch(postJson("/api/report", { code: "BBBBBB", result: "failed" }), env);
+  await worker.fetch(postJson("/api/report", { code: "BBBBBB", result: "failed" }), env);
   res = await worker.fetch(
     postJson("/api/report", { code: "BBBBBB", result: "failed" }),
     env
   );
   data = await res.json();
-  assert.equal(data.failed, 2);
+  assert.equal(data.failed, 3);
   assert.equal(data.status, "disabled");
 
   res = await worker.fetch(req("/api/draw"), env);
@@ -310,6 +338,37 @@ await checkAsync("接口：重复提交更新剩余次数并重新启用", async
   const data = await res.json();
   assert.equal(data.code, "AAAAAA");
   assert.equal(data.remaining, 2);
+});
+
+await checkAsync("接口：超过48小时自动失效并进入失效列表", async () => {
+  const env = makeEnv();
+  await worker.fetch(postJson("/api/submit", { code: "OLD123", remaining: 3 }), env);
+  await worker.fetch(postJson("/api/submit", { code: "NEW123", remaining: 2 }), env);
+  // 模拟 OLD123 已入池超过 48 小时
+  env.DB.codes.get("OLD123").expires_at = "2020-01-01T00:00:00.000Z";
+
+  let res = await worker.fetch(req("/api/stats"), env);
+  let { stats } = await res.json();
+  assert.equal(stats.active_codes, 1);
+  assert.equal(stats.invalid_codes, 1);
+  assert.equal(stats.expired_codes, 1);
+
+  res = await worker.fetch(req("/api/invalid"), env);
+  const data = await res.json();
+  assert.equal(data.invalid.length, 1);
+  assert.equal(data.invalid[0].code, "OL**23");
+  assert.equal(data.invalid[0].status, "expired");
+
+  // 过期码不会被抽到
+  res = await worker.fetch(req("/api/draw"), env);
+  assert.equal((await res.json()).code, "NEW123");
+
+  // 重新提交刷新有效期并恢复
+  await worker.fetch(postJson("/api/submit", { code: "OLD123", remaining: 3 }), env);
+  res = await worker.fetch(req("/api/stats"), env);
+  stats = (await res.json()).stats;
+  assert.equal(stats.active_codes, 2);
+  assert.equal(stats.invalid_codes, 0);
 });
 
 await checkAsync("接口：stats 汇总正确", async () => {
