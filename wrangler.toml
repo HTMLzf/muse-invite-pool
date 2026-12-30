@@ -6,7 +6,7 @@ compatibility_date = "2024-11-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "muse-invite-pool"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "cbcb972d-2e93-4736-97dd-c1327813a05c"
 
 # 可选：取消注释并填入 Turnstile site key 后，提交表单会显示人机验证。
 # 同时要用 wrangler secret put TURNSTILE_SECRET_KEY 设置密钥，见 README。
