@@ -1,0 +1,14 @@
+name = "muse-invite-pool"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+# D1 数据库绑定。创建数据库后，把 database_id 换成 wrangler 输出的真实 ID。
+[[d1_databases]]
+binding = "DB"
+database_name = "muse-invite-pool"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# 可选：取消注释并填入 Turnstile site key 后，提交表单会显示人机验证。
+# 同时要用 wrangler secret put TURNSTILE_SECRET_KEY 设置密钥，见 README。
+# [vars]
+# TURNSTILE_SITE_KEY = "your-turnstile-site-key"

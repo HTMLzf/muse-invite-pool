@@ -1,0 +1,21 @@
+{
+  "name": "muse-invite-pool",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Muse 邀请码共享池 — Cloudflare Workers + D1 独立社区项目",
+  "scripts": {
+    "check": "node --check src/index.js",
+    "db:create": "wrangler d1 create muse-invite-pool",
+    "db:schema": "wrangler d1 execute muse-invite-pool --remote --file=./schema.sql",
+    "db:schema:local": "wrangler d1 execute muse-invite-pool --local --file=./schema.sql",
+    "db:seed": "wrangler d1 execute muse-invite-pool --remote --file=./seed.sql",
+    "db:seed:local": "wrangler d1 execute muse-invite-pool --local --file=./seed.sql",
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "test": "node test/test.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
