@@ -412,6 +412,400 @@ function escapeHtml(value) {
     .replaceAll('"', "&quot;");
 }
 
+// ---------- 管理员与运维数据 ----------
+// 安全设计：密码只存 PBKDF2 哈希（Worker Secret），登录限流防爆破，
+// 会话为 HMAC 签名 Cookie（HttpOnly + Secure + SameSite=Strict），12 小时过期。
+export const ADMIN_SESSION_MS = 12 * 60 * 60 * 1000;
+export const LOGIN_LIMIT = 5; // 每 IP 每 15 分钟最多尝试次数
+export const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+
+function b64url(bytes) {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+function b64urlDecode(text) {
+  const padded = text.replaceAll("-", "+").replaceAll("_", "/") +
+    "=".repeat((4 - (text.length % 4)) % 4);
+  const bin = atob(padded);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+function timingSafeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+
+export async function hashPassword(password, saltBytes, iterations = 210000) {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", hash: "SHA-256", salt: saltBytes, iterations }, key, 256
+  );
+  return `pbkdf2$${iterations}$${b64url(saltBytes)}$${b64url(new Uint8Array(bits))}`;
+}
+
+export async function verifyPassword(password, stored) {
+  try {
+    const [scheme, iterText, saltText, hashText] = String(stored || "").split("$");
+    if (scheme !== "pbkdf2") return false;
+    const candidate = await hashPassword(
+      password, b64urlDecode(saltText), Number(iterText)
+    );
+    const a = new TextEncoder().encode(candidate);
+    const b = new TextEncoder().encode(stored);
+    return timingSafeEqual(a, b);
+  } catch {
+    return false;
+  }
+}
+
+async function hmacSign(secret, data) {
+  const key = await crypto.subtle.importKey(
+    "raw", new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" }, false, ["sign"]
+  );
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(data));
+  return b64url(new Uint8Array(sig));
+}
+
+export async function createSessionToken(secret, now = Date.now()) {
+  const payload = b64url(new TextEncoder().encode(JSON.stringify({
+    sub: "admin",
+    exp: now + ADMIN_SESSION_MS,
+    nonce: newToken(),
+  })));
+  return `${payload}.${await hmacSign(secret, payload)}`;
+}
+
+export async function verifySessionToken(secret, token, now = Date.now()) {
+  try {
+    if (!secret || !token) return false;
+    const [payload, sig] = String(token).split(".");
+    if (!payload || !sig) return false;
+    const expected = await hmacSign(secret, payload);
+    if (!timingSafeEqual(new TextEncoder().encode(sig), new TextEncoder().encode(expected))) {
+      return false;
+    }
+    const data = JSON.parse(new TextDecoder().decode(b64urlDecode(payload)));
+    return data.sub === "admin" && typeof data.exp === "number" && data.exp > now;
+  } catch {
+    return false;
+  }
+}
+
+function parseCookies(request) {
+  const header = request.headers.get("cookie") || "";
+  const out = {};
+  for (const part of header.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx > 0) out[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
+  }
+  return out;
+}
+
+async function isAdmin(env, request) {
+  const token = parseCookies(request).admin_session;
+  return verifySessionToken(env.ADMIN_SESSION_SECRET || "", token);
+}
+
+async function logEvent(env, type) {
+  try {
+    await env.DB.prepare(
+      "INSERT INTO events (type, created_at) VALUES (?, ?)"
+    ).bind(type, new Date().toISOString()).run();
+  } catch {
+    // 统计失败不影响主流程
+  }
+}
+
+async function handleAdminLogin(env, request) {
+  if (!env.ADMIN_USERNAME || !env.ADMIN_PASSWORD_HASH || !env.ADMIN_SESSION_SECRET) {
+    return json({ ok: false, error: "管理员未配置。" }, 503);
+  }
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "请求格式不正确。" }, 400);
+  }
+  const ip = request.headers.get("cf-connecting-ip") || "unknown";
+  const ipHash = await hashIp(ip, env.IP_HASH_SALT || "");
+  const now = Date.now();
+  const row = await env.DB.prepare(
+    "SELECT ip_hash, action, count, reset_at FROM rate_limits WHERE ip_hash = ? AND action = ?"
+  ).bind(ipHash, "admin_login").first();
+  const decision = checkRateLimit(row, now, LOGIN_LIMIT, LOGIN_WINDOW_MS);
+  if (!decision.allowed) {
+    return json({ ok: false, error: "尝试次数过多，请 15 分钟后再试。" }, 429);
+  }
+  const usernameOk = typeof body.username === "string" &&
+    timingSafeEqual(
+      new TextEncoder().encode(body.username),
+      new TextEncoder().encode(env.ADMIN_USERNAME)
+    );
+  const passwordOk = typeof body.password === "string" &&
+    (await verifyPassword(body.password, env.ADMIN_PASSWORD_HASH));
+  if (!usernameOk || !passwordOk) {
+    await env.DB.prepare(
+      `INSERT INTO rate_limits (ip_hash, action, count, reset_at) VALUES (?, ?, ?, ?)
+       ON CONFLICT(ip_hash, action) DO UPDATE SET count = excluded.count, reset_at = excluded.reset_at`
+    ).bind(ipHash, "admin_login", decision.count, decision.resetAt).run();
+    await logEvent(env, "admin_login_failed");
+    return json({ ok: false, error: "账号或密码不正确。" }, 401);
+  }
+  await env.DB.prepare(
+    "DELETE FROM rate_limits WHERE ip_hash = ? AND action = ?"
+  ).bind(ipHash, "admin_login").run();
+  const token = await createSessionToken(env.ADMIN_SESSION_SECRET);
+  await logEvent(env, "admin_login");
+  return new Response(JSON.stringify({ ok: true }), {
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "set-cookie": `admin_session=${token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=${ADMIN_SESSION_MS / 1000}`,
+    },
+  });
+}
+
+function handleAdminLogout() {
+  return new Response(JSON.stringify({ ok: true }), {
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "set-cookie": "admin_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0",
+    },
+  });
+}
+
+async function handleAdminStats(env, request) {
+  if (!(await isAdmin(env, request))) {
+    return json({ ok: false, error: "未登录或会话已过期。" }, 401);
+  }
+  await sweepExpired(env);
+  const today = new Date().toISOString().slice(0, 10);
+  const statsRow = await env.DB.prepare(
+    `SELECT
+       COUNT(*) AS total_codes,
+       COALESCE(SUM(CASE WHEN status = 'active' AND remaining > 0 THEN 1 ELSE 0 END), 0) AS active_codes,
+       COALESCE(SUM(CASE WHEN status IN ('expired','disabled','exhausted') THEN 1 ELSE 0 END), 0) AS invalid_codes,
+       COALESCE(SUM(CASE WHEN status = 'active' THEN remaining ELSE 0 END), 0) AS total_remaining,
+       COALESCE(SUM(claimed), 0) AS total_claimed,
+       COALESCE(SUM(worked), 0) AS total_worked,
+       COALESCE(SUM(failed), 0) AS total_failed,
+       COALESCE((SELECT COUNT(*) FROM reservations WHERE status = 'active'), 0) AS active_reservations
+     FROM codes`
+  ).first();
+  const { results: todayEvents } = await env.DB.prepare(
+    `SELECT type, COUNT(*) AS n FROM events
+     WHERE substr(created_at, 1, 10) = ? GROUP BY type`
+  ).bind(today).all();
+  const { results: weekViews } = await env.DB.prepare(
+    `SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS n FROM events
+     WHERE type = 'page_view' AND created_at >= date('now', '-6 days')
+     GROUP BY day ORDER BY day`
+  ).all();
+  const { results: codes } = await env.DB.prepare(
+    `SELECT code, remaining, claimed, worked, failed, status, created_at, expires_at
+     FROM codes ORDER BY created_at DESC LIMIT 100`
+  ).all();
+  let dbBytes = null;
+  try {
+    const pageCount = await env.DB.prepare("PRAGMA page_count").first();
+    const pageSize = await env.DB.prepare("PRAGMA page_size").first();
+    const pc = Object.values(pageCount || {})[0];
+    const ps = Object.values(pageSize || {})[0];
+    if (pc && ps) dbBytes = pc * ps;
+  } catch {}
+  const todayMap = {};
+  for (const r of todayEvents || []) todayMap[r.type] = r.n;
+  return json({
+    ok: true,
+    stats: statsRow,
+    today: todayMap,
+    week_views: weekViews || [],
+    codes: codes || [],
+    db_bytes: dbBytes,
+    free_quota: { workers_requests_per_day: 100000, d1_storage_bytes: 5 * 1024 * 1024 * 1024 },
+  });
+}
+
+export function renderAdminPage() {
+  return `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<title>运维看板 · Muse 邀请码共享池</title>
+<style>
+  :root{--primary:#3370ff;--text-1:#1f2329;--text-2:#646a73;--text-3:#8f959e;
+    --bg:#f2f4f7;--card:#fff;--fill:#f7f8fa;--divider:#f0f1f3;--danger:#f54a45}
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  body{margin:0;background:var(--bg);color:var(--text-1);
+    font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;font-size:15px}
+  .app{max-width:560px;margin:0 auto;padding:16px 12px 40px}
+  h1{font-size:19px;margin:6px 4px 14px;display:flex;align-items:center;gap:10px}
+  h1 .sp{flex:1}
+  .card{background:var(--card);border-radius:14px;box-shadow:0 2px 12px rgba(31,35,41,.045);
+    padding:16px;margin-top:12px}
+  .card h3{margin:0 0 12px;font-size:15.5px}
+  label{display:block;font-size:13px;color:var(--text-2);margin:12px 0 6px}
+  input{width:100%;border:1px solid transparent;background:var(--fill);border-radius:8px;
+    padding:12px 14px;font-size:16px;outline:0;color:var(--text-1)}
+  input:focus{border-color:var(--primary);background:#fff}
+  .btn{display:flex;align-items:center;justify-content:center;width:100%;min-height:46px;border:0;
+    border-radius:8px;background:var(--primary);color:#fff;font-size:15.5px;font-weight:600;
+    cursor:pointer;margin-top:16px;font-family:inherit}
+  .btn:active{opacity:.85}
+  .btn-ghost{width:auto;min-height:34px;padding:0 16px;margin:0;background:var(--fill);
+    color:var(--text-2);font-size:13px}
+  .msg{font-size:13px;color:var(--danger);min-height:20px;margin:10px 0 0;text-align:center}
+  .grid{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+  .metric{background:var(--fill);border-radius:10px;padding:12px 4px;text-align:center}
+  .metric b{display:block;font-size:19px;color:var(--primary);font-variant-numeric:tabular-nums}
+  .metric span{font-size:11.5px;color:var(--text-3)}
+  .bar{height:6px;border-radius:3px;background:var(--fill);overflow:hidden;margin:8px 0 4px}
+  .bar i{display:block;height:100%;background:var(--primary);border-radius:3px}
+  .small{font-size:12.5px;color:var(--text-3);line-height:1.7}
+  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  th{color:var(--text-3);font-weight:500;text-align:left;padding:6px 4px}
+  td{padding:7px 4px;border-top:1px solid var(--divider);font-variant-numeric:tabular-nums}
+  .mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:700;letter-spacing:.08em}
+  .tag{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--fill);color:var(--text-2)}
+  .tag-active{background:#e6f7ea;color:#1f9d3a}
+  .hidden{display:none}
+</style>
+</head>
+<body>
+<div class="app">
+  <h1>运维看板<span class="sp"></span>
+    <button class="btn btn-ghost hidden" id="logoutBtn" type="button">退出登录</button></h1>
+
+  <div class="card" id="loginCard">
+    <h3>管理员登录</h3>
+    <form id="loginForm">
+      <label for="username">账号</label>
+      <input id="username" autocomplete="username" required>
+      <label for="password">密码</label>
+      <input id="password" type="password" autocomplete="current-password" required>
+      <button class="btn" type="submit" id="loginBtn">登录</button>
+      <p class="msg" id="loginMsg"></p>
+    </form>
+    <p class="small">仅站长可见。登录失败 5 次将锁定 15 分钟，会话 12 小时过期。</p>
+  </div>
+
+  <div id="dash" class="hidden">
+    <div class="card">
+      <h3>今日数据</h3>
+      <div class="grid">
+        <div class="metric"><b id="mViews">-</b><span>页面访问</span></div>
+        <div class="metric"><b id="mDraws">-</b><span>抽取次数</span></div>
+        <div class="metric"><b id="mSubmits">-</b><span>提交邀请码</span></div>
+        <div class="metric"><b id="mReports">-</b><span>反馈次数</span></div>
+      </div>
+      <p class="small" id="weekViews"></p>
+    </div>
+    <div class="card">
+      <h3>池子状态</h3>
+      <div class="grid">
+        <div class="metric"><b id="mActive">-</b><span>有效邀请码</span></div>
+        <div class="metric"><b id="mRemaining">-</b><span>剩余次数</span></div>
+        <div class="metric"><b id="mReserved">-</b><span>锁定中</span></div>
+        <div class="metric"><b id="mInvalid">-</b><span>已失效</span></div>
+        <div class="metric"><b id="mClaimed">-</b><span>累计抽取</span></div>
+        <div class="metric"><b id="mWorked">-</b><span>累计兑换</span></div>
+        <div class="metric"><b id="mFailed">-</b><span>失效标记</span></div>
+        <div class="metric"><b id="mTotal">-</b><span>邀请码总数</span></div>
+      </div>
+    </div>
+    <div class="card">
+      <h3>免费额度估算</h3>
+      <p class="small" id="quotaText">加载中…</p>
+      <div class="bar"><i id="quotaBar" style="width:0%"></i></div>
+      <p class="small">Workers 免费版每天 10 万次请求、D1 免费 5GB 存储；当前账号未绑支付方式，不会产生费用。此处为站内事件估算，精确用量以 Cloudflare 控制台为准。</p>
+    </div>
+    <div class="card">
+      <h3>邀请码明细（最近 100 个）</h3>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>邀请码</th><th>状态</th><th>剩余</th><th>抽取</th><th>兑换</th><th>失效标记</th><th>过期时间</th></tr></thead>
+        <tbody id="codeRows"></tbody>
+      </table></div>
+    </div>
+  </div>
+</div>
+<script>
+const $ = (id) => document.getElementById(id);
+async function loadDash() {
+  const res = await fetch("/api/admin/stats", { cache: "no-store" });
+  if (!res.ok) return false;
+  const data = await res.json();
+  if (!data.ok) return false;
+  $("loginCard").classList.add("hidden");
+  $("dash").classList.remove("hidden");
+  $("logoutBtn").classList.remove("hidden");
+  const t = data.today || {};
+  $("mViews").textContent = t.page_view || 0;
+  $("mDraws").textContent = t.draw || 0;
+  $("mSubmits").textContent = t.submit || 0;
+  $("mReports").textContent = t.report || 0;
+  $("weekViews").textContent = "近 7 天访问：" +
+    (data.week_views.length ? data.week_views.map((d) => d.day.slice(5) + " " + d.n).join(" · ") : "暂无数据");
+  const s = data.stats;
+  $("mActive").textContent = s.active_codes;
+  $("mRemaining").textContent = s.total_remaining;
+  $("mReserved").textContent = s.active_reservations;
+  $("mInvalid").textContent = s.invalid_codes;
+  $("mClaimed").textContent = s.total_claimed;
+  $("mWorked").textContent = s.total_worked;
+  $("mFailed").textContent = s.total_failed;
+  $("mTotal").textContent = s.total_codes;
+  const todayReq = (t.page_view || 0) + (t.draw || 0) + (t.submit || 0) + (t.report || 0);
+  const quota = data.free_quota.workers_requests_per_day;
+  $("quotaText").textContent = "今日站内请求约 " + todayReq + " / " + quota.toLocaleString() +
+    " 次（" + (todayReq / quota * 100).toFixed(2) + "%）" +
+    (data.db_bytes ? " · 数据库约 " + (data.db_bytes / 1024).toFixed(0) + " KB / 5 GB" : "");
+  $("quotaBar").style.width = Math.min(100, todayReq / quota * 100) + "%";
+  const statusText = { active: "有效", expired: "已过期", disabled: "已失效", exhausted: "已用完" };
+  $("codeRows").innerHTML = data.codes.map((c) =>
+    "<tr><td class='mono'>" + c.code + "</td>" +
+    "<td><span class='tag tag-" + c.status + "'>" + (statusText[c.status] || c.status) + "</span></td>" +
+    "<td>" + c.remaining + "</td><td>" + c.claimed + "</td><td>" + c.worked + "</td><td>" + c.failed + "</td>" +
+    "<td>" + (c.expires_at ? new Date(c.expires_at).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "-") + "</td></tr>"
+  ).join("") || "<tr><td colspan='7'>暂无邀请码</td></tr>";
+  return true;
+}
+loadDash();
+$("loginForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("loginBtn").disabled = true;
+  $("loginMsg").textContent = "";
+  try {
+    const res = await fetch("/api/admin/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: $("username").value.trim(), password: $("password").value }),
+    });
+    const data = await res.json();
+    if (data.ok) { $("password").value = ""; await loadDash(); }
+    else $("loginMsg").textContent = data.error || "登录失败。";
+  } catch {
+    $("loginMsg").textContent = "网络出错，请重试。";
+  } finally {
+    $("loginBtn").disabled = false;
+  }
+});
+$("logoutBtn").addEventListener("click", async () => {
+  await fetch("/api/admin/logout", { method: "POST" });
+  location.reload();
+});
+</script>
+</body>
+</html>`;
+}
+
 export function renderPage(env = {}) {
   const siteKey = env.TURNSTILE_SITE_KEY || "";
   const turnstileWidget = siteKey
@@ -928,9 +1322,6 @@ async function loadStats() {
   $("stats").classList.remove("skeleton");
 }
 loadStats();
-setInterval(() => {
-  if (!document.hidden) { loadStats(); loadInvalid(); }
-}, 10000);
 
 async function loadInvalid() {
   try {
@@ -1206,10 +1597,15 @@ $("submitForm").addEventListener("submit", async (event) => {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
+    const track = (type) => {
+      const p = logEvent(env, type);
+      if (ctx && ctx.waitUntil) ctx.waitUntil(p);
+    };
     const url = new URL(request.url);
     try {
       if (url.pathname === "/" && request.method === "GET") {
+        track("page_view");
         return new Response(renderPage(env), {
           headers: {
             "content-type": "text/html; charset=utf-8",
@@ -1219,13 +1615,39 @@ export default {
         });
       }
       if (url.pathname === "/api/draw" && request.method === "GET") {
-        return await handleDraw(env, request);
+        const res = await handleDraw(env, request);
+        if (res.ok) track("draw");
+        return res;
       }
       if (url.pathname === "/api/submit" && request.method === "POST") {
-        return await handleSubmit(env, request);
+        const res = await handleSubmit(env, request);
+        if (res.ok) track("submit");
+        return res;
       }
       if (url.pathname === "/api/report" && request.method === "POST") {
-        return await handleReport(env, request);
+        const res = await handleReport(env, request);
+        if (res.ok) track("report");
+        return res;
+      }
+      if (url.pathname === "/admin" && request.method === "GET") {
+        return new Response(renderAdminPage(), {
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "cache-control": "no-store",
+            "x-content-type-options": "nosniff",
+            "x-robots-tag": "noindex, nofollow",
+            "referrer-policy": "no-referrer",
+          },
+        });
+      }
+      if (url.pathname === "/api/admin/login" && request.method === "POST") {
+        return await handleAdminLogin(env, request);
+      }
+      if (url.pathname === "/api/admin/logout" && request.method === "POST") {
+        return handleAdminLogout();
+      }
+      if (url.pathname === "/api/admin/stats" && request.method === "GET") {
+        return await handleAdminStats(env, request);
       }
       if (url.pathname === "/api/stats" && request.method === "GET") {
         return await handleStats(env);
