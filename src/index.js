@@ -447,15 +447,22 @@ export function renderPage(env = {}) {
     border-top-color:#fff;animation:spin .7s linear infinite}
   @keyframes spin{to{transform:rotate(360deg)}}
 
-  .feedback{margin-top:16px;display:none}
+  .feedback{margin-top:14px;display:none}
   .feedback.show{display:block;animation:fadeUp .3s ease}
   @keyframes fadeUp{from{opacity:0;transform:translateY(6px)}}
-  .feedback p{margin:0 0 10px;font-size:13px;color:var(--text-2);text-align:center}
-  .feedback .row{display:flex;gap:10px}
-  .btn-ok{flex:1;background:transparent;border:1.5px solid var(--success);color:var(--success);min-height:46px;font-size:15px}
-  .btn-bad{flex:1;background:transparent;border:1.5px solid var(--danger);color:var(--danger);min-height:46px;font-size:15px}
-  .btn-ok.done{background:var(--success);color:#fff}
-  .btn-bad.done{background:var(--danger);color:#fff}
+  .feedback p{margin:0 0 8px;font-size:12.5px;color:var(--text-3);text-align:center}
+  .feedback .row{display:flex;gap:8px;background:var(--fill);border-radius:10px;padding:4px}
+  .btn-ok,.btn-bad{flex:1;min-height:40px;font-size:14px;border-radius:7px;background:transparent}
+  .btn-ok{color:#1f9d3a}
+  .btn-bad{color:var(--danger)}
+  .btn-ok:active{background:#e6f7ea}
+  .btn-bad:active{background:#ffece8}
+  .btn-ok.done{background:#e6f7ea;box-shadow:inset 0 0 0 1px #9fe3ae}
+  .btn-bad.done{background:#ffece8;box-shadow:inset 0 0 0 1px #ffb3ad}
+  @media (prefers-color-scheme:dark){
+    .btn-ok:active,.btn-ok.done{background:#17301d}
+    .btn-bad:active,.btn-bad.done{background:#3d1d1d}
+  }
   .msg{font-size:13px;color:var(--text-2);text-align:center;margin:12px 0 0;min-height:20px}
   .msg:empty{margin:0;min-height:0}
 
@@ -509,6 +516,39 @@ export function renderPage(env = {}) {
   .tab.active{color:var(--primary)}
   .tab:active{transform:scale(.94)}
 
+  /* 功能菜单行：次要功能收进一行，点击弹底部抽屉，减少滚动 */
+  .menu-row{display:flex;align-items:center;gap:12px;width:100%;padding:13px 16px;
+    background:none;border:0;cursor:pointer;font-family:inherit;text-align:left;color:var(--text-1)}
+  .menu-row + .menu-row{border-top:1px solid var(--border)}
+  .menu-row:active{background:var(--fill)}
+  .menu-icon{flex:none;width:32px;height:32px;border-radius:8px;display:grid;place-items:center}
+  .menu-icon svg{width:18px;height:18px}
+  .mi-red{background:#ffece8;color:#f54a45}
+  .mi-gray{background:var(--fill);color:var(--text-2)}
+  .mi-blue{background:var(--primary-light);color:var(--primary)}
+  .menu-row .mt{flex:1;font-size:14.5px;font-weight:500}
+  .menu-row .mh{font-size:12.5px;color:var(--text-3)}
+  .menu-row .chev{flex:none;color:var(--text-4);font-size:16px;line-height:1}
+  @media (prefers-color-scheme:dark){.mi-red{background:#3d1d1d}}
+
+  /* 底部弹层（Bottom Sheet） */
+  .sheet-mask{position:fixed;inset:0;z-index:40;background:rgba(31,35,41,.45);
+    opacity:0;pointer-events:none;transition:opacity .25s}
+  .sheet-mask.show{opacity:1;pointer-events:auto}
+  .sheet{position:fixed;left:50%;bottom:0;z-index:41;width:100%;max-width:480px;
+    background:var(--card);border-radius:16px 16px 0 0;
+    padding:8px 16px calc(18px + env(safe-area-inset-bottom));
+    transform:translate(-50%,105%);transition:transform .32s cubic-bezier(.32,.72,.24,1);
+    max-height:82dvh;overflow-y:auto;overscroll-behavior:contain}
+  .sheet.show{transform:translate(-50%,0)}
+  .sheet-handle{width:36px;height:4px;border-radius:2px;background:var(--border);margin:4px auto 10px}
+  .sheet-head{display:flex;align-items:center;margin-bottom:6px}
+  .sheet-head h3{flex:1;margin:0;font-size:16px;font-weight:600}
+  .sheet-close{flex:none;width:30px;height:30px;border:0;border-radius:50%;background:var(--fill);
+    color:var(--text-2);font-size:15px;cursor:pointer;display:grid;place-items:center}
+  .sheet .desc{font-size:12.5px;color:var(--text-3);margin:0 0 12px}
+  .sheet .cell{padding-left:0;padding-right:0}
+
   /* Toast */
   .toast{position:fixed;left:50%;bottom:calc(var(--tab-h) + env(safe-area-inset-bottom) + 22px);z-index:30;
     transform:translate(-50%,16px);background:rgba(29,33,41,.92);color:#fff;font-size:14px;
@@ -531,15 +571,16 @@ export function renderPage(env = {}) {
     .tag-expired{background:#3a2c14;color:#ffcf8a}
     .tag-disabled{background:#3d1d1d;color:#ff9a9e}
   }
-  .empty{padding:20px 16px;text-align:center;color:var(--text-4);font-size:13px}
+  .empty{padding:14px 16px;text-align:center;color:var(--text-4);font-size:13px}
   .report-row{display:flex;gap:10px}
-  .report-row input{flex:1;min-width:0;border:1.5px solid var(--border);border-radius:999px;
-    background:var(--fill);color:var(--text-1);font-size:16px;padding:0 18px;min-height:48px;
+  .report-row input{flex:1;min-width:0;border:1px solid var(--border);border-radius:8px;
+    background:var(--fill);color:var(--text-1);font-size:16px;padding:0 14px;min-height:44px;
     text-transform:uppercase;letter-spacing:.16em;font-weight:600;outline:0;
     font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
   .report-row input:focus{border-color:var(--danger)}
-  .report-row .btn{width:auto;flex:none;padding:0 22px;min-height:48px;font-size:15px;
-    background:transparent;border:1.5px solid var(--danger);color:var(--danger)}
+  .report-row .btn{width:auto;flex:none;padding:0 20px;min-height:44px;font-size:14.5px;
+    background:#ffece8;border:0;color:var(--danger)}
+  @media (prefers-color-scheme:dark){.report-row .btn{background:#3d1d1d}}
   footer{text-align:center;font-size:12px;color:var(--text-4);margin-top:22px;line-height:1.8}
   footer a{color:var(--text-3)}
   @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
@@ -593,8 +634,28 @@ export function renderPage(env = {}) {
         </div>
       </div>
 
-      <div class="card">
-        <h3>报告失效邀请码</h3>
+      <div class="cells">
+        <button class="menu-row" data-sheet="sheet-report" type="button">
+          <span class="menu-icon mi-red"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 9v4M12 17h.01"/><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/></svg></span>
+          <span class="mt">报告失效邀请码</span>
+          <span class="mh">码用不了？</span><span class="chev">›</span>
+        </button>
+        <button class="menu-row" data-sheet="sheet-invalid" type="button">
+          <span class="menu-icon mi-gray"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="m5.5 5.5 13 13"/></svg></span>
+          <span class="mt">失效列表</span>
+          <span class="badge" id="invalidBadge">0 个</span><span class="chev">›</span>
+        </button>
+        <button class="menu-row" data-sheet="sheet-steps" type="button">
+          <span class="menu-icon mi-blue"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4H6.5A2.5 2.5 0 0 0 4 6.5v13z"/><path d="M4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5"/></svg></span>
+          <span class="mt">三步兑换</span>
+          <span class="mh">48 小时内</span><span class="chev">›</span>
+        </button>
+      </div>
+
+      <div class="sheet-mask" id="sheetMask"></div>
+      <div class="sheet" id="sheet-report" role="dialog" aria-label="报告失效邀请码">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head"><h3>报告失效邀请码</h3><button class="sheet-close" data-close type="button">✕</button></div>
         <p class="desc">发现池子里的码用不了？填进来报告，被标记失效 3 次后自动移入失效列表。</p>
         <div class="report-row">
           <input id="reportInput" maxlength="6" placeholder="6 位邀请码" autocomplete="off"
@@ -603,14 +664,15 @@ export function renderPage(env = {}) {
         </div>
         <p class="msg" id="reportCodeMsg"></p>
       </div>
-
-      <div class="cells">
-        <div class="cells-title invalid-head">失效列表 <span class="badge" id="invalidBadge">0 个</span></div>
+      <div class="sheet" id="sheet-invalid" role="dialog" aria-label="失效列表">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head"><h3>失效列表</h3><button class="sheet-close" data-close type="button">✕</button></div>
+        <p class="desc">超过 48 小时过期、多次被标记失效或次数用完的码会移到这里。</p>
         <div id="invalidList"><div class="empty">正在加载…</div></div>
       </div>
-
-      <div class="cells">
-        <div class="cells-title">三步兑换</div>
+      <div class="sheet" id="sheet-steps" role="dialog" aria-label="三步兑换">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head"><h3>三步兑换</h3><button class="sheet-close" data-close type="button">✕</button></div>
         <div class="cell"><div class="num">1</div><div class="body"><b>先保存邀请码</b>，再加入 Muse，48 小时倒计时从账号创建开始</div></div>
         <div class="cell"><div class="num">2</div><div class="body">手机 App：<b>设置 &gt; Redeem referral code</b>，手动填码确认</div></div>
         <div class="cell"><div class="num">3</div><div class="body">网页版：<b>Settings &gt; General &gt; Usage &gt; Redeem invite code</b></div></div>
@@ -723,6 +785,23 @@ document.querySelectorAll(".tab").forEach((tab) => {
     buzz(8);
   });
 });
+
+/* 底部弹层 */
+function closeSheets() {
+  document.querySelectorAll(".sheet").forEach((el) => el.classList.remove("show"));
+  $("sheetMask").classList.remove("show");
+}
+document.querySelectorAll("[data-sheet]").forEach((row) => {
+  row.addEventListener("click", () => {
+    closeSheets();
+    $(row.dataset.sheet).classList.add("show");
+    $("sheetMask").classList.add("show");
+    buzz(8);
+  });
+});
+$("sheetMask").addEventListener("click", closeSheets);
+document.querySelectorAll("[data-close]").forEach((btn) =>
+  btn.addEventListener("click", closeSheets));
 
 /* 分享本站 */
 $("shareBtn").addEventListener("click", async () => {
