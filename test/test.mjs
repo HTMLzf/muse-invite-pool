@@ -490,6 +490,30 @@ await checkAsync("接口：预留防超发，超时释放，同 IP 重抽同码"
   assert.ok(tokenA);
 });
 
+await checkAsync("接口：码已使用立即标记失效，锁定2分钟", async () => {
+  const env = makeEnv();
+  await worker.fetch(postJson("/api/submit", { code: "USE001", remaining: 3 }), env);
+  let res = await worker.fetch(req("/api/draw"), env);
+  let data = await res.json();
+  assert.equal(data.code, "USE001");
+  const holdMs = Date.parse(data.hold_until) - Date.now();
+  assert.ok(holdMs > 100 * 1000 && holdMs <= 120 * 1000, "锁定约2分钟: " + holdMs);
+
+  res = await worker.fetch(
+    postJson("/api/report", { code: "USE001", result: "worked", consume_all: true, token: data.token }),
+    env
+  );
+  data = await res.json();
+  assert.equal(data.remaining, 0);
+  assert.equal(data.status, "exhausted");
+
+  // 已失效的码进失效列表且不再发放
+  res = await worker.fetch(req("/api/invalid"), env);
+  assert.equal((await res.json()).invalid[0].code, "US**01");
+  res = await worker.fetch(req("/api/draw"), env);
+  assert.equal(res.status, 404);
+});
+
 await checkAsync("接口：同一 IP 提交超限返回 429", async () => {
   const env = makeEnv();
   for (let i = 0; i < 10; i += 1) {
