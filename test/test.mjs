@@ -7,6 +7,10 @@ import worker, {
   pickCode,
   applyReport,
   checkRateLimit,
+  hashPassword,
+  verifyPassword,
+  createSessionToken,
+  verifySessionToken,
 } from "../src/index.js";
 
 let passed = 0;
@@ -244,6 +248,11 @@ class MockD1 {
               r.status = "expired";
             }
           }
+          return { success: true };
+        }
+        if (sql.includes("INSERT INTO events")) return { success: true };
+        if (sql.includes("DELETE FROM rate_limits")) {
+          db.rateLimits.delete(`${args[0]}:${args[1]}`);
           return { success: true };
         }
         if (sql.includes("INSERT INTO rate_limits")) {
@@ -539,6 +548,22 @@ await checkAsync("接口：首页包含披露与兑换说明", async () => {
   assert.match(html, /请勿付费买码/);
   assert.match(html, /48 小时内/);
   assert.match(html, /不要向任何人提供密码或验证码/);
+});
+
+await checkAsync("管理员：密码哈希校验与会话签名", async () => {
+  const salt = new Uint8Array(16).fill(7);
+  const stored = await hashPassword("correct-horse-battery", salt, 1000);
+  assert.equal(await verifyPassword("correct-horse-battery", stored), true);
+  assert.equal(await verifyPassword("wrong-password", stored), false);
+  assert.equal(await verifyPassword("correct-horse-battery", "garbage"), false);
+  const token = await createSessionToken("test-secret", 1000000);
+  assert.equal(await verifySessionToken("test-secret", token, 1000001), true);
+  assert.equal(await verifySessionToken("other-secret", token, 1000001), false);
+  assert.equal(await verifySessionToken("test-secret", token + "x", 1000001), false);
+  assert.equal(
+    await verifySessionToken("test-secret", token, 1000000 + 13 * 60 * 60 * 1000),
+    false
+  );
 });
 
 console.log(`\n全部 ${passed} 项测试通过。`);
