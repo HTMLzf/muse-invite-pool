@@ -682,6 +682,35 @@ async function handleAdminStats(env, request) {
   });
 }
 
+async function handleAdminCodes(env, request) {
+  if (!(await isAdmin(env, request))) {
+    return json({ ok: false, error: "未登录或会话已过期。" }, 401);
+  }
+  await sweepExpired(env);
+  const url = new URL(request.url);
+  const q = (url.searchParams.get("q") || "").trim().toUpperCase().slice(0, 32);
+  const page = Math.max(1, Number(url.searchParams.get("page")) || 1);
+  const pageSize = Math.min(50, Math.max(5, Number(url.searchParams.get("page_size")) || 20));
+  const where = q ? "WHERE code LIKE ?" : "";
+  const binds = q ? [`%${q}%`] : [];
+  const totalRow = await env.DB.prepare(
+    `SELECT COUNT(*) AS total FROM codes ${where}`
+  ).bind(...binds).first();
+  const { results } = await env.DB.prepare(
+    `SELECT code, remaining, claimed, worked, failed, status, created_at, expires_at
+     FROM codes ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`
+  ).bind(...binds, pageSize, (page - 1) * pageSize).all();
+  const total = totalRow ? totalRow.total : 0;
+  return json({
+    ok: true,
+    codes: results || [],
+    total,
+    page,
+    page_size: pageSize,
+    has_more: page * pageSize < total,
+  });
+}
+
 export function renderAdminPage() {
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -727,6 +756,27 @@ export function renderAdminPage() {
   .tag{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--fill);color:var(--text-2)}
   .tag-active{background:#e6f7ea;color:#1f9d3a}
   .hidden{display:none}
+  .app{padding-bottom:96px}
+  .tabbar{display:none;position:fixed;left:0;right:0;bottom:0;z-index:20;
+    background:rgba(255,255,255,.94);backdrop-filter:blur(12px);
+    border-top:1px solid var(--divider);padding:6px 12px calc(6px + env(safe-area-inset-bottom))}
+  .tabbar.show{display:flex}
+  .tabbar button{flex:1;border:0;background:none;font-family:inherit;cursor:pointer;
+    font-size:13px;color:var(--text-3);padding:6px 0 2px;display:flex;flex-direction:column;
+    align-items:center;gap:2px}
+  .tabbar button svg{width:24px;height:24px}
+  .tabbar button.active{color:var(--primary);font-weight:700}
+  .search-wrap{position:relative;margin-bottom:12px}
+  .search-wrap input{padding-left:40px}
+  .search-wrap svg{position:absolute;left:13px;top:50%;transform:translateY(-50%);
+    width:18px;height:18px;color:var(--text-3)}
+  .code-item{padding:13px 2px;border-top:1px solid var(--divider)}
+  .code-item:first-child{border-top:0;padding-top:2px}
+  .code-top{display:flex;align-items:center;gap:10px}
+  .code-top .mono{font-size:17px}
+  .code-meta{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:8px;
+    font-size:12.5px;color:var(--text-2);font-variant-numeric:tabular-nums}
+  .load-more{text-align:center;color:var(--text-3);font-size:13px;padding:16px 0 4px}
   .input-wrap{position:relative}
   .input-wrap input{padding-right:40px}
   .clear-btn{display:none;position:absolute;right:8px;top:50%;transform:translateY(-50%);
@@ -775,6 +825,7 @@ export function renderAdminPage() {
   </div>
 
   <div id="dash" class="hidden">
+   <div id="tabData">
     <div class="card">
       <h3>今日数据</h3>
       <div class="grid">
@@ -804,15 +855,30 @@ export function renderAdminPage() {
       <div class="bar"><i id="quotaBar" style="width:0%"></i></div>
       <p class="small">Workers 免费版每天 10 万次请求、D1 免费 5GB 存储；当前账号未绑支付方式，不会产生费用。此处为站内事件估算，精确用量以 Cloudflare 控制台为准。</p>
     </div>
+   </div>
+   <div id="tabCodes" class="hidden">
     <div class="card">
-      <h3>邀请码明细（最近 100 个）</h3>
-      <div style="overflow-x:auto"><table>
-        <thead><tr><th>邀请码</th><th>状态</th><th>剩余</th><th>抽取</th><th>兑换</th><th>失效标记</th><th>过期时间</th></tr></thead>
-        <tbody id="codeRows"></tbody>
-      </table></div>
+      <h3>邀请码明细 <span class="small" id="codeTotal"></span></h3>
+      <div class="search-wrap">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+        <input id="codeSearch" placeholder="搜索邀请码" autocomplete="off">
+        <button class="clear-btn" type="button" data-clear="codeSearch" aria-label="清空搜索">×</button>
+      </div>
+      <div id="codeList"></div>
+      <div class="load-more" id="loadMore">上拉加载更多</div>
+      <div id="sentinel" style="height:1px"></div>
     </div>
+   </div>
   </div>
 </div>
+<nav class="tabbar" id="tabbar">
+  <button type="button" id="tabBtnData" class="active">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg>
+    数据</button>
+  <button type="button" id="tabBtnCodes">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M3 13h18"/></svg>
+    邀请码</button>
+</nav>
 <script>
 const $ = (id) => document.getElementById(id);
 async function loadDash() {
@@ -845,13 +911,8 @@ async function loadDash() {
     " 次（" + (todayReq / quota * 100).toFixed(2) + "%）" +
     (data.db_bytes ? " · 数据库约 " + (data.db_bytes / 1024).toFixed(0) + " KB / 5 GB" : "");
   $("quotaBar").style.width = Math.min(100, todayReq / quota * 100) + "%";
-  const statusText = { active: "有效", expired: "已过期", disabled: "已失效", exhausted: "已用完" };
-  $("codeRows").innerHTML = data.codes.map((c) =>
-    "<tr><td class='mono'>" + c.code + "</td>" +
-    "<td><span class='tag tag-" + c.status + "'>" + (statusText[c.status] || c.status) + "</span></td>" +
-    "<td>" + c.remaining + "</td><td>" + c.claimed + "</td><td>" + c.worked + "</td><td>" + c.failed + "</td>" +
-    "<td>" + (c.expires_at ? new Date(c.expires_at).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "-") + "</td></tr>"
-  ).join("") || "<tr><td colspan='7'>暂无邀请码</td></tr>";
+  $("tabbar").classList.add("show");
+  loadCodes(true);
   return true;
 }
 document.querySelectorAll("[data-clear]").forEach((btn) => {
@@ -861,6 +922,61 @@ document.querySelectorAll("[data-clear]").forEach((btn) => {
   btn.addEventListener("click", () => { input.value = ""; sync(); input.focus(); });
   sync();
 });
+const statusText = { active: "有效", expired: "已过期", disabled: "已失效", exhausted: "已用完" };
+let codePage = 0, codeHasMore = true, codeLoading = false, codeQuery = "";
+async function loadCodes(reset) {
+  if (codeLoading) return;
+  if (reset) { codePage = 0; codeHasMore = true; $("codeList").innerHTML = ""; }
+  if (!codeHasMore) return;
+  codeLoading = true;
+  $("loadMore").textContent = "加载中…";
+  try {
+    const res = await fetch("/api/admin/codes?q=" + encodeURIComponent(codeQuery) +
+      "&page=" + (codePage + 1) + "&page_size=20", { cache: "no-store" });
+    const data = await res.json();
+    if (!data.ok) { $("loadMore").textContent = data.error || "加载失败"; return; }
+    codePage = data.page;
+    codeHasMore = data.has_more;
+    $("codeTotal").textContent = "共 " + data.total + " 个";
+    const html = data.codes.map((c) =>
+      "<div class='code-item'><div class='code-top'><span class='mono'>" + c.code + "</span>" +
+      "<span class='tag tag-" + c.status + "'>" + (statusText[c.status] || c.status) + "</span></div>" +
+      "<div class='code-meta'><span>剩余 " + c.remaining + "</span><span>抽取 " + c.claimed +
+      "</span><span>兑换 " + c.worked + "</span><span>失效标记 " + c.failed + "</span><span>过期 " +
+      (c.expires_at ? new Date(c.expires_at).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "-") +
+      "</span></div></div>"
+    ).join("");
+    $("codeList").insertAdjacentHTML("beforeend", html);
+    if (!data.codes.length && codePage === 1) {
+      $("codeList").innerHTML = "<p class='small' style='text-align:center;padding:20px 0'>没有找到邀请码</p>";
+    }
+    $("loadMore").textContent = codeHasMore ? "上拉加载更多" : "已经到底了";
+  } catch {
+    $("loadMore").textContent = "网络出错，上拉重试";
+  } finally {
+    codeLoading = false;
+  }
+}
+new IntersectionObserver((entries) => {
+  if (entries[0].isIntersecting && !$("tabCodes").classList.contains("hidden")) loadCodes(false);
+}, { rootMargin: "200px" }).observe($("sentinel"));
+let searchTimer = null;
+$("codeSearch").addEventListener("input", (e) => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    codeQuery = e.target.value.trim().toUpperCase();
+    loadCodes(true);
+  }, 350);
+});
+function switchTab(codes) {
+  $("tabData").classList.toggle("hidden", codes);
+  $("tabCodes").classList.toggle("hidden", !codes);
+  $("tabBtnData").classList.toggle("active", !codes);
+  $("tabBtnCodes").classList.toggle("active", codes);
+  window.scrollTo(0, 0);
+}
+$("tabBtnData").addEventListener("click", () => switchTab(false));
+$("tabBtnCodes").addEventListener("click", () => switchTab(true));
 loadDash();
 $("loginForm").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -1770,6 +1886,9 @@ export default {
       }
       if (url.pathname === "/api/admin/logout" && request.method === "POST") {
         return handleAdminLogout();
+      }
+      if (url.pathname === "/api/admin/codes" && request.method === "GET") {
+        return await handleAdminCodes(env, request);
       }
       if (url.pathname === "/api/admin/stats" && request.method === "GET") {
         return await handleAdminStats(env, request);
