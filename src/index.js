@@ -524,7 +524,7 @@ async function logEvent(env, type) {
 async function getAdminConfig(env) {
   try {
     const { results } = await env.DB.prepare(
-      "SELECT key, value FROM admin_config WHERE key IN ('username','password_hash','setup_token_hash','setup_expires_at')"
+      "SELECT key, value FROM admin_config WHERE key IN ('username','password_hash','setup_enabled_until')"
     ).all();
     const map = {};
     for (const r of results || []) map[r.key] = r.value;
@@ -548,7 +548,6 @@ async function handleAdminSetup(env, request) {
   }
   const username = typeof body.username === "string" ? body.username.trim() : "";
   const password = typeof body.password === "string" ? body.password : "";
-  const token = typeof body.token === "string" ? body.token.trim() : "";
   if (!/^[A-Za-z0-9_-]{3,32}$/.test(username)) {
     return json({ ok: false, error: "账号需为 3-32 位字母、数字、下划线或连字符。" }, 400);
   }
@@ -556,18 +555,14 @@ async function handleAdminSetup(env, request) {
     return json({ ok: false, error: "密码至少 12 位，建议用密码管理器生成。" }, 400);
   }
   const config = await getAdminConfig(env);
-  if (!config.setup_token_hash || Date.parse(config.setup_expires_at || "") < Date.now()) {
-    return json({ ok: false, error: "设置链接已过期或已使用，请让站长重新生成。" }, 403);
-  }
-  const tokenHash = await sha256Hex(token);
-  if (!timingSafeEqual(new TextEncoder().encode(tokenHash), new TextEncoder().encode(config.setup_token_hash))) {
-    return json({ ok: false, error: "设置口令不正确。" }, 403);
+  if (Date.parse(config.setup_enabled_until || "") < Date.now()) {
+    return json({ ok: false, error: "当前未开启密码设置，请让站长助手开启后再试。" }, 403);
   }
   const passwordHash = await hashPassword(password, crypto.getRandomValues(new Uint8Array(16)));
   await env.DB.batch([
     env.DB.prepare("INSERT INTO admin_config (key, value) VALUES ('username', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(username),
     env.DB.prepare("INSERT INTO admin_config (key, value) VALUES ('password_hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(passwordHash),
-    env.DB.prepare("DELETE FROM admin_config WHERE key IN ('setup_token_hash','setup_expires_at')"),
+    env.DB.prepare("DELETE FROM admin_config WHERE key IN ('setup_token_hash','setup_expires_at','setup_enabled_until')"),
   ]);
   await logEvent(env, "admin_setup");
   return json({ ok: true });
@@ -732,6 +727,13 @@ export function renderAdminPage() {
   .tag{font-size:11px;font-weight:600;padding:2px 8px;border-radius:999px;background:var(--fill);color:var(--text-2)}
   .tag-active{background:#e6f7ea;color:#1f9d3a}
   .hidden{display:none}
+  .input-wrap{position:relative}
+  .input-wrap input{padding-right:40px}
+  .clear-btn{display:none;position:absolute;right:8px;top:50%;transform:translateY(-50%);
+    width:24px;height:24px;border:0;border-radius:50%;background:#e5e6eb;color:#646a73;
+    font-size:14px;line-height:1;cursor:pointer;align-items:center;justify-content:center;padding:0}
+  .clear-btn.show{display:flex}
+  .clear-btn:active{background:#c9cdd4}
 </style>
 </head>
 <body>
@@ -743,9 +745,11 @@ export function renderAdminPage() {
     <h3>管理员登录</h3>
     <form id="loginForm">
       <label for="username">账号</label>
-      <input id="username" autocomplete="username" required>
+      <div class="input-wrap"><input id="username" autocomplete="username" required>
+        <button class="clear-btn" type="button" data-clear="username" aria-label="清空账号">×</button></div>
       <label for="password">密码</label>
-      <input id="password" type="password" autocomplete="current-password" required>
+      <div class="input-wrap"><input id="password" type="password" autocomplete="current-password" required>
+        <button class="clear-btn" type="button" data-clear="password" aria-label="清空密码">×</button></div>
       <button class="btn" type="submit" id="loginBtn">登录</button>
       <p class="msg" id="loginMsg"></p>
     </form>
@@ -756,18 +760,18 @@ export function renderAdminPage() {
   <div class="card hidden" id="setupCard">
     <h3>设置管理员账号</h3>
     <form id="setupForm">
-      <label for="setupToken">一次性设置口令（向站长助手索取，1 小时内有效）</label>
-      <input id="setupToken" autocomplete="off" required>
       <label for="setupUsername">账号</label>
-      <input id="setupUsername" autocomplete="username" required>
-      <label for="setupPassword">密码（至少 12 位）</label>
-      <input id="setupPassword" type="password" autocomplete="new-password" required>
+      <input id="setupUsername" value="musebro-admin" readonly>
+      <label for="setupPassword">设置密码（至少 12 位）</label>
+      <div class="input-wrap"><input id="setupPassword" type="password" autocomplete="new-password" required>
+        <button class="clear-btn" type="button" data-clear="setupPassword" aria-label="清空密码">×</button></div>
       <label for="setupPassword2">再输一次密码</label>
-      <input id="setupPassword2" type="password" autocomplete="new-password" required>
+      <div class="input-wrap"><input id="setupPassword2" type="password" autocomplete="new-password" required>
+        <button class="clear-btn" type="button" data-clear="setupPassword2" aria-label="清空密码">×</button></div>
       <button class="btn" type="submit" id="setupBtn">保存并生效</button>
       <p class="msg" id="setupMsg"></p>
     </form>
-    <p class="small">密码只以哈希形式存入数据库，设置口令用后立即失效。</p>
+    <p class="small">密码只以哈希形式存入数据库。设置窗口由站长助手限时开启，保存后立即关闭。</p>
   </div>
 
   <div id="dash" class="hidden">
@@ -850,6 +854,13 @@ async function loadDash() {
   ).join("") || "<tr><td colspan='7'>暂无邀请码</td></tr>";
   return true;
 }
+document.querySelectorAll("[data-clear]").forEach((btn) => {
+  const input = $(btn.dataset.clear);
+  const sync = () => btn.classList.toggle("show", input.value.length > 0);
+  input.addEventListener("input", sync);
+  btn.addEventListener("click", () => { input.value = ""; sync(); input.focus(); });
+  sync();
+});
 loadDash();
 $("loginForm").addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -888,7 +899,6 @@ $("setupForm").addEventListener("submit", async (e) => {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
-        token: $("setupToken").value.trim(),
         username: $("setupUsername").value.trim(),
         password: $("setupPassword").value,
       }),
