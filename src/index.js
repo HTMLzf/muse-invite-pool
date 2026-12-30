@@ -360,15 +360,15 @@ export function renderPage(env = {}) {
     --primary:#3370ff; --primary-dark:#245bdb; --primary-light:#eaf1ff;
     --violet:#7c5cff; --success:#34c724; --danger:#f54a45; --warning:#ff8800;
     --text-1:#1f2329; --text-2:#646a73; --text-3:#8f959e; --text-4:#bbbfc4;
-    --bg:#f5f6f7; --card:#fff; --fill:#f5f6f7; --border:#dee0e3;
-    --radius:12px; --nav-h:48px; --tab-h:54px;
-    --shadow:0 1px 6px rgba(31,35,41,.05);
+    --bg:#f2f4f7; --card:#fff; --fill:#f7f8fa; --border:#eef0f2; --divider:#f0f1f3;
+    --radius:14px; --nav-h:48px; --tab-h:54px;
+    --shadow:0 2px 12px rgba(31,35,41,.045);
   }
   @media (prefers-color-scheme:dark){
     :root{ color-scheme:dark;
       --primary:#3c7eff; --primary-light:#1c2b4a;
       --text-1:#f2f3f5; --text-2:#c9cdd4; --text-3:#86909c; --text-4:#4e5969;
-      --bg:#17171a; --card:#232327; --fill:#2e2e33; --border:#333338;
+      --bg:#141416; --card:#1f1f22; --fill:#28282d; --border:#2a2a2e; --divider:#2a2a2e;
       --shadow:none;
     }
   }
@@ -384,7 +384,7 @@ export function renderPage(env = {}) {
   .navbar{position:sticky;top:0;z-index:20;height:calc(var(--nav-h) + env(safe-area-inset-top));
     padding-top:env(safe-area-inset-top);display:flex;align-items:center;gap:10px;padding-left:16px;padding-right:16px;
     background:color-mix(in srgb,var(--card) 88%,transparent);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
-    border-bottom:1px solid var(--border)}
+    border-bottom:1px solid var(--divider)}
   .logo{width:32px;height:32px;border-radius:9px;flex:none;display:grid;place-items:center;color:#fff;
     font-weight:800;font-size:17px;background:linear-gradient(135deg,var(--primary),var(--violet))}
   .navbar h1{font-size:17px;font-weight:600;margin:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -396,13 +396,13 @@ export function renderPage(env = {}) {
 
   /* 头部数据卡 */
   .hero{border-radius:var(--radius);padding:14px 16px 12px;background:var(--card);
-    box-shadow:var(--shadow);border:1px solid var(--border)}
+    box-shadow:var(--shadow)}
   .hero h2{margin:0;font-size:17px;font-weight:600;display:flex;align-items:center;gap:8px}
   .hero h2::before{content:"";width:4px;height:16px;border-radius:2px;background:var(--primary)}
   .hero p{margin:3px 0 0 12px;font-size:12.5px;color:var(--text-3)}
   .stats{display:flex;margin-top:12px;background:var(--fill);border-radius:10px;padding:10px 0}
   .stat{flex:1;text-align:center}
-  .stat + .stat{border-left:1px solid var(--border)}
+  .stat + .stat{border-left:1px solid var(--divider)}
   .stat b{display:block;font-size:19px;font-weight:700;line-height:1.2;color:var(--primary);
     font-variant-numeric:tabular-nums}
   .stat span{font-size:11.5px;color:var(--text-3)}
@@ -413,16 +413,17 @@ export function renderPage(env = {}) {
   /* 通知栏（NoticeBar） */
   .notice{display:flex;gap:7px;align-items:flex-start;margin-top:10px;padding:9px 12px;border-radius:10px;
     background:#fff8ec;color:#8a5a00;font-size:12.5px;line-height:1.5}
-  @media (prefers-color-scheme:dark){.notice{background:#3a2c14;color:#ffcf8a}}
+  @media (prefers-color-scheme:dark){.notice{background:#3a2c14;color:#ffcf8a}
+    .ticket{border-color:#3a3a40}}
   .notice svg{flex:none;margin-top:2px}
 
   .card{background:var(--card);border-radius:var(--radius);box-shadow:var(--shadow);
-    border:1px solid var(--border);padding:14px 16px;margin-top:10px}
+    padding:14px 16px;margin-top:10px}
   .card h3{margin:0 0 4px;font-size:16px;font-weight:600}
   .card .desc{margin:0 0 10px;font-size:12.5px;color:var(--text-3)}
 
   /* 票券式邀请码 */
-  .ticket{border:1.5px dashed var(--text-4);border-radius:12px;padding:12px 12px 10px;text-align:center;
+  .ticket{border:1.5px dashed #d7dbe0;border-radius:12px;padding:12px 12px 10px;text-align:center;
     background:var(--fill);position:relative;transition:border-color .25s}
   .ticket.has-code{border-color:var(--primary);background:var(--primary-light)}
   .ticket .label{font-size:12px;color:var(--text-3);letter-spacing:.12em}
@@ -468,10 +469,11 @@ export function renderPage(env = {}) {
 
   /* 列表项（Cell） */
   .cells{background:var(--card);border-radius:var(--radius);box-shadow:var(--shadow);
-    border:1px solid var(--border);margin-top:10px;overflow:hidden}
+    margin-top:10px;overflow:hidden}
   .cells-title{padding:13px 16px 4px;font-size:15.5px;font-weight:600}
   .cell{display:flex;gap:11px;padding:11px 16px;align-items:flex-start}
-  .cell + .cell{border-top:1px solid var(--border)}
+  .cell{position:relative}
+  .cell + .cell::before{content:"";position:absolute;top:0;left:44px;right:0;height:1px;background:var(--divider)}
   .cell .num{flex:none;width:22px;height:22px;border-radius:50%;background:var(--primary-light);
     color:var(--primary);font-size:12px;font-weight:700;display:grid;place-items:center;margin-top:1px}
   .cell .body{flex:1;font-size:14px;color:var(--text-2)}
@@ -480,9 +482,10 @@ export function renderPage(env = {}) {
 
   /* 表单（Cell 式输入组） */
   .form-group{background:var(--card);border-radius:var(--radius);box-shadow:var(--shadow);
-    border:1px solid var(--border);margin-top:10px;overflow:hidden}
+    margin-top:10px;overflow:hidden}
   .field{display:flex;align-items:center;gap:12px;padding:6px 16px;min-height:58px}
-  .field + .field{border-top:1px solid var(--border)}
+  .field{position:relative}
+  .field + .field::before{content:"";position:absolute;top:0;left:16px;right:0;height:1px;background:var(--divider)}
   .field label{flex:none;width:76px;font-size:15px;font-weight:500}
   .field input{flex:1;min-width:0;border:0;outline:0;background:transparent;color:var(--text-1);
     font-size:16px;font-family:inherit;padding:10px 0}
@@ -508,7 +511,7 @@ export function renderPage(env = {}) {
   .tabbar{position:fixed;left:50%;transform:translateX(-50%);bottom:0;z-index:20;width:100%;max-width:480px;
     display:flex;background:color-mix(in srgb,var(--card) 92%,transparent);
     backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);
-    border-top:1px solid var(--border);padding-bottom:env(safe-area-inset-bottom)}
+    border-top:1px solid var(--divider);padding-bottom:env(safe-area-inset-bottom)}
   .tab{flex:1;border:0;background:none;cursor:pointer;font-family:inherit;
     height:var(--tab-h);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
     color:var(--text-3);font-size:11px;font-weight:500}
@@ -519,7 +522,8 @@ export function renderPage(env = {}) {
   /* 功能菜单行：次要功能收进一行，点击弹底部抽屉，减少滚动 */
   .menu-row{display:flex;align-items:center;gap:12px;width:100%;padding:13px 16px;
     background:none;border:0;cursor:pointer;font-family:inherit;text-align:left;color:var(--text-1)}
-  .menu-row + .menu-row{border-top:1px solid var(--border)}
+  .menu-row{position:relative}
+  .menu-row + .menu-row::before{content:"";position:absolute;top:0;left:60px;right:0;height:1px;background:var(--divider)}
   .menu-row:active{background:var(--fill)}
   .menu-icon{flex:none;width:32px;height:32px;border-radius:8px;display:grid;place-items:center}
   .menu-icon svg{width:18px;height:18px}
@@ -560,7 +564,8 @@ export function renderPage(env = {}) {
   .badge{background:var(--fill);color:var(--text-2);font-size:12px;font-weight:600;
     padding:2px 10px;border-radius:999px}
   .invalid-row{display:flex;align-items:center;gap:10px;padding:11px 16px}
-  .invalid-row + .invalid-row{border-top:1px solid var(--border)}
+  .invalid-row{position:relative}
+  .invalid-row + .invalid-row::before{content:"";position:absolute;top:0;left:16px;right:0;height:1px;background:var(--divider)}
   .invalid-row .mcode{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
     font-weight:700;letter-spacing:.14em;color:var(--text-3);text-decoration:line-through}
   .tag{margin-left:auto;flex:none;font-size:11px;font-weight:600;padding:3px 9px;border-radius:999px}
@@ -573,7 +578,7 @@ export function renderPage(env = {}) {
   }
   .empty{padding:14px 16px;text-align:center;color:var(--text-4);font-size:13px}
   .report-row{display:flex;gap:10px}
-  .report-row input{flex:1;min-width:0;border:1px solid var(--border);border-radius:8px;
+  .report-row input{flex:1;min-width:0;border:1px solid transparent;border-radius:8px;
     background:var(--fill);color:var(--text-1);font-size:16px;padding:0 14px;min-height:44px;
     text-transform:uppercase;letter-spacing:.16em;font-weight:600;outline:0;
     font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
