@@ -2,7 +2,8 @@
 // 独立社区项目，与 Meta 无关。无账号系统，不收集个人信息；IP 只存哈希。
 
 export const CODE_PATTERN = /^[A-Z0-9]{6}$/;
-export const MAX_FAILED = 2;
+export const MAX_FAILED = 3; // 被标记失效达到此次数后自动移入失效列表
+export const CODE_TTL_MS = 48 * 60 * 60 * 1000; // 邀请码在池中有效期 48 小时
 export const SUBMIT_LIMIT = 10; // 每 IP 每小时最多提交次数
 export const REPORT_LIMIT = 30; // 每 IP 每小时最多反馈次数
 export const RATE_WINDOW_MS = 60 * 60 * 1000;
@@ -24,13 +25,22 @@ export function validateRemaining(remaining) {
   );
 }
 
-export function isDrawable(row) {
+export function isDrawable(row, now = Date.now()) {
   return (
     row != null &&
     row.status === "active" &&
     row.remaining > 0 &&
-    row.failed < MAX_FAILED
+    row.failed < MAX_FAILED &&
+    (!row.expires_at || Date.parse(row.expires_at) > now)
   );
+}
+
+export function expiryFrom(now = Date.now()) {
+  return new Date(now + CODE_TTL_MS).toISOString();
+}
+
+export function maskCode(code) {
+  return code.slice(0, 2) + "**" + code.slice(4);
 }
 
 // 轮换规则：优先被领取次数最少的码，其次最久没被抽到的码。
@@ -131,9 +141,20 @@ async function verifyTurnstile(env, token, request) {
   return data.success === true;
 }
 
+// 惰性清理：超过 48 小时有效期的码标记为已过期，移入失效列表。
+async function sweepExpired(env) {
+  const nowIso = new Date().toISOString();
+  await env.DB.prepare(
+    "UPDATE codes SET status = 'expired' WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?"
+  )
+    .bind(nowIso)
+    .run();
+}
+
 async function handleDraw(env) {
+  await sweepExpired(env);
   const row = await env.DB.prepare(
-    `SELECT code, remaining, claimed, worked, failed, created_at, last_drawn_at, status
+    `SELECT code, remaining, claimed, worked, failed, created_at, last_drawn_at, status, expires_at
      FROM codes
      WHERE status = 'active' AND remaining > 0 AND failed < ?
      ORDER BY claimed ASC, COALESCE(last_drawn_at, '') ASC, created_at ASC
@@ -158,6 +179,7 @@ async function handleDraw(env) {
     code: row.code,
     remaining: row.remaining,
     claimed: row.claimed + 1,
+    expires_at: row.expires_at || null,
   });
 }
 
@@ -196,19 +218,21 @@ async function handleSubmit(env, request) {
     );
   }
   const nowIso = new Date().toISOString();
-  // 同一邀请码重复提交视为更新剩余次数并重新启用，同时清零失败计数，
-  // 方便码主在次数变化后回来更新。
+  const expiresAt = expiryFrom();
+  // 同一邀请码重复提交视为更新剩余次数并重新启用，同时清零失败计数、
+  // 刷新 48 小时有效期，方便码主在次数变化后回来更新。
   await env.DB.prepare(
-    `INSERT INTO codes (code, remaining, claimed, worked, failed, created_at, last_drawn_at, status)
-     VALUES (?, ?, 0, 0, 0, ?, NULL, 'active')
+    `INSERT INTO codes (code, remaining, claimed, worked, failed, created_at, last_drawn_at, status, expires_at)
+     VALUES (?, ?, 0, 0, 0, ?, NULL, 'active', ?)
      ON CONFLICT(code) DO UPDATE SET
        remaining = excluded.remaining,
        failed = 0,
-       status = 'active'`
+       status = 'active',
+       expires_at = excluded.expires_at`
   )
-    .bind(code, remaining, nowIso)
+    .bind(code, remaining, nowIso, expiresAt)
     .run();
-  return json({ ok: true, code, remaining });
+  return json({ ok: true, code, remaining, expires_at: expiresAt });
 }
 
 async function handleReport(env, request) {
@@ -240,7 +264,7 @@ async function handleReport(env, request) {
     );
   }
   const row = await env.DB.prepare(
-    "SELECT code, remaining, claimed, worked, failed, created_at, last_drawn_at, status FROM codes WHERE code = ?"
+    "SELECT code, remaining, claimed, worked, failed, created_at, last_drawn_at, status, expires_at FROM codes WHERE code = ?"
   )
     .bind(code)
     .first();
@@ -261,14 +285,18 @@ async function handleReport(env, request) {
     worked: next.worked,
     failed: next.failed,
     status: next.status,
+    failed_limit: MAX_FAILED,
   });
 }
 
 async function handleStats(env) {
+  await sweepExpired(env);
   const row = await env.DB.prepare(
     `SELECT
        COUNT(*) AS total_codes,
        COALESCE(SUM(CASE WHEN status = 'active' AND remaining > 0 AND failed < ? THEN 1 ELSE 0 END), 0) AS active_codes,
+       COALESCE(SUM(CASE WHEN status IN ('expired', 'disabled', 'exhausted') THEN 1 ELSE 0 END), 0) AS invalid_codes,
+       COALESCE(SUM(CASE WHEN status = 'expired' THEN 1 ELSE 0 END), 0) AS expired_codes,
        COALESCE(SUM(CASE WHEN status = 'active' THEN remaining ELSE 0 END), 0) AS total_remaining,
        COALESCE(SUM(claimed), 0) AS total_claimed,
        COALESCE(SUM(worked), 0) AS total_worked,
@@ -278,6 +306,29 @@ async function handleStats(env) {
     .bind(MAX_FAILED)
     .first();
   return json({ ok: true, stats: row });
+}
+
+// 失效列表：过期 / 多次被标记失效 / 已用完的码（打码展示）。
+async function handleInvalidList(env) {
+  await sweepExpired(env);
+  const { results } = await env.DB.prepare(
+    `SELECT code, status, failed, worked, expires_at, created_at
+     FROM codes
+     WHERE status IN ('expired', 'disabled', 'exhausted')
+     ORDER BY COALESCE(expires_at, created_at) DESC
+     LIMIT 50`
+  ).all();
+  const reason = { expired: "超过48小时已过期", disabled: "多次被标记失效", exhausted: "次数已用完" };
+  return json({
+    ok: true,
+    invalid: (results || []).map((r) => ({
+      code: maskCode(r.code),
+      status: r.status,
+      reason: reason[r.status] || r.status,
+      failed: r.failed,
+      expires_at: r.expires_at || null,
+    })),
+  });
 }
 
 function escapeHtml(value) {
@@ -468,6 +519,30 @@ export function renderPage(env = {}) {
     max-width:calc(100vw - 48px);text-align:center;box-shadow:0 8px 24px rgba(0,0,0,.2)}
   .toast.show{opacity:1;transform:translate(-50%,0)}
 
+  .invalid-head{display:flex;align-items:center;gap:8px}
+  .badge{background:var(--fill);color:var(--text-2);font-size:12px;font-weight:600;
+    padding:2px 10px;border-radius:999px}
+  .invalid-row{display:flex;align-items:center;gap:10px;padding:11px 16px}
+  .invalid-row + .invalid-row{border-top:1px solid var(--border)}
+  .invalid-row .mcode{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-weight:700;letter-spacing:.14em;color:var(--text-3);text-decoration:line-through}
+  .tag{margin-left:auto;flex:none;font-size:11px;font-weight:600;padding:3px 9px;border-radius:999px}
+  .tag-expired{background:#fff1e5;color:#b25e09}
+  .tag-disabled{background:#ffece8;color:#cb272d}
+  .tag-exhausted{background:var(--fill);color:var(--text-3)}
+  @media (prefers-color-scheme:dark){
+    .tag-expired{background:#3a2c14;color:#ffcf8a}
+    .tag-disabled{background:#3d1d1d;color:#ff9a9e}
+  }
+  .empty{padding:20px 16px;text-align:center;color:var(--text-4);font-size:13px}
+  .report-row{display:flex;gap:10px}
+  .report-row input{flex:1;min-width:0;border:1.5px solid var(--border);border-radius:999px;
+    background:var(--fill);color:var(--text-1);font-size:16px;padding:0 18px;min-height:48px;
+    text-transform:uppercase;letter-spacing:.16em;font-weight:600;outline:0;
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+  .report-row input:focus{border-color:var(--danger)}
+  .report-row .btn{width:auto;flex:none;padding:0 22px;min-height:48px;font-size:15px;
+    background:transparent;border:1.5px solid var(--danger);color:var(--danger)}
   footer{text-align:center;font-size:12px;color:var(--text-4);margin-top:22px;line-height:1.8}
   footer a{color:var(--text-3)}
   @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
@@ -486,15 +561,16 @@ export function renderPage(env = {}) {
       <h2>免费领取邀请码</h2>
       <p>有多的也留一个给下一位 · 互惠分享，兑换成功双方得奖励</p>
       <div class="stats skeleton" id="stats">
-        <div class="stat"><b id="statActive">0</b><span>可领取的码</span></div>
+        <div class="stat"><b id="statActive">0</b><span>有效邀请码</span></div>
         <div class="stat"><b id="statRemaining">0</b><span>合计剩余次数</span></div>
+        <div class="stat"><b id="statInvalid">0</b><span>已失效</span></div>
         <div class="stat"><b id="statWorked">0</b><span>已成功兑换</span></div>
       </div>
     </div>
 
     <div class="notice">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
-      <div>抽到码后<strong>先保存再加入 Muse</strong>，并在加入后 <strong>48 小时内</strong>手动填码兑换，只打开加入链接不算兑换。</div>
+      <div>抽到码后<strong>先保存再加入 Muse</strong>，并在加入后 <strong>48 小时内</strong>手动填码兑换，只打开加入链接不算兑换。池中邀请码入池 <strong>48 小时后自动失效</strong>，保证池子里都是新鲜的码。</div>
     </div>
 
     <!-- 领码 -->
@@ -518,6 +594,22 @@ export function renderPage(env = {}) {
           </div>
           <p class="msg" id="reportMsg"></p>
         </div>
+      </div>
+
+      <div class="card">
+        <h3>报告失效邀请码</h3>
+        <p class="desc">发现池子里的码用不了？填进来报告，被标记失效 3 次后自动移入失效列表。</p>
+        <div class="report-row">
+          <input id="reportInput" maxlength="6" placeholder="6 位邀请码" autocomplete="off"
+            autocapitalize="characters" spellcheck="false" enterkeyhint="send">
+          <button class="btn" id="reportCodeBtn" type="button">报告失效</button>
+        </div>
+        <p class="msg" id="reportCodeMsg"></p>
+      </div>
+
+      <div class="cells">
+        <div class="cells-title invalid-head">失效列表 <span class="badge" id="invalidBadge">0 个</span></div>
+        <div id="invalidList"><div class="empty">正在加载…</div></div>
       </div>
 
       <div class="cells">
@@ -558,7 +650,8 @@ export function renderPage(env = {}) {
         <div class="cells-title">分享说明</div>
         <div class="cell"><div class="dot"></div><div class="body">提交后立即进入池子，按被领取次数轮换发放</div></div>
         <div class="cell"><div class="dot"></div><div class="body">兑换成功反馈会自动扣减剩余次数，用完自动下架</div></div>
-        <div class="cell"><div class="dot"></div><div class="body">两次失效反馈后该码停用，重新提交可恢复</div></div>
+        <div class="cell"><div class="dot"></div><div class="body">邀请码入池 <b>48 小时后自动失效</b>并移入失效列表，重新提交可刷新有效期</div></div>
+        <div class="cell"><div class="dot"></div><div class="body">被标记失效 3 次后自动移入失效列表，重新提交可恢复</div></div>
       </div>
     </section>
 
@@ -654,12 +747,33 @@ async function loadStats() {
     if (data.ok) {
       $("statActive").textContent = data.stats.active_codes;
       $("statRemaining").textContent = data.stats.total_remaining;
+      $("statInvalid").textContent = data.stats.invalid_codes;
       $("statWorked").textContent = data.stats.total_worked;
+      $("invalidBadge").textContent = data.stats.invalid_codes + " 个";
     }
   } catch { /* 保持占位 */ }
   $("stats").classList.remove("skeleton");
 }
 loadStats();
+
+async function loadInvalid() {
+  try {
+    const res = await fetch("/api/invalid");
+    const data = await res.json();
+    const list = $("invalidList");
+    if (!data.ok || !data.invalid.length) {
+      list.innerHTML = '<div class="empty">暂无失效邀请码，池子很新鲜 ✨</div>';
+      return;
+    }
+    list.innerHTML = data.invalid.map((item) =>
+      '<div class="invalid-row"><span class="mcode">' + item.code + '</span>' +
+      '<span class="tag tag-' + item.status + '">' + item.reason + '</span></div>'
+    ).join("");
+  } catch {
+    $("invalidList").innerHTML = '<div class="empty">加载失败，下拉刷新试试</div>';
+  }
+}
+loadInvalid();
 
 function setLoading(btn, loading, text) {
   btn.disabled = loading;
@@ -680,7 +794,10 @@ $("drawBtn").addEventListener("click", async () => {
     }
     currentCode = data.code;
     $("drawnCode").textContent = data.code;
-    $("codeRemain").textContent = "这个码还可使用 " + data.remaining + " 次 · 先保存，48 小时内兑换";
+    const exp = data.expires_at ? new Date(data.expires_at) : null;
+    $("codeRemain").textContent = "还可使用 " + data.remaining + " 次" +
+      (exp ? " · 池中有效期至 " + exp.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "") +
+      " · 先保存，48 小时内兑换";
     const ticket = $("ticket");
     ticket.classList.add("has-code");
     ticket.classList.remove("pop"); void ticket.offsetWidth; ticket.classList.add("pop");
@@ -730,10 +847,13 @@ async function report(result) {
       btn.classList.add("done");
       $("reportMsg").textContent = result === "worked"
         ? "谢谢反馈，祝使用愉快！"
-        : "谢谢反馈，这个码会被降权或移出池子。";
+        : (data.status === "disabled"
+            ? "谢谢反馈，这个码已被标记失效并移入失效列表。"
+            : "谢谢反馈，已记录失效标记（" + data.failed + "/" + data.failed_limit + "），满 3 次自动失效。");
       toast("反馈成功");
       buzz(12);
       loadStats();
+      loadInvalid();
     } else {
       $("reportMsg").textContent = data.error || "反馈失败。";
       $("workedBtn").disabled = false;
@@ -745,6 +865,40 @@ async function report(result) {
     $("failedBtn").disabled = false;
   }
 }
+$("reportInput").addEventListener("input", (e) => {
+  e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+});
+$("reportCodeBtn").addEventListener("click", async () => {
+  const code = $("reportInput").value.trim().toUpperCase();
+  if (!/^[A-Z0-9]{6}$/.test(code)) { toast("请输入 6 位邀请码"); $("reportInput").focus(); return; }
+  const btn = $("reportCodeBtn");
+  btn.disabled = true;
+  try {
+    const res = await fetch("/api/report", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code, result: "failed" }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      $("reportCodeMsg").textContent = data.status === "disabled"
+        ? "已收到，这个码已被标记失效并移入失效列表。"
+        : "已记录失效标记（" + data.failed + "/" + data.failed_limit + "），满 3 次自动失效。";
+      toast("报告成功");
+      $("reportInput").value = "";
+      buzz(12);
+      loadStats();
+      loadInvalid();
+    } else {
+      $("reportCodeMsg").textContent = data.error || "报告失败。";
+      toast(data.error || "报告失败");
+    }
+  } catch {
+    toast("网络出错，请重试");
+  } finally {
+    btn.disabled = false;
+  }
+});
 $("workedBtn").addEventListener("click", () => report("worked"));
 $("failedBtn").addEventListener("click", () => report("failed"));
 
@@ -793,12 +947,13 @@ $("submitForm").addEventListener("submit", async (event) => {
     });
     const data = await res.json();
     if (data.ok) {
-      $("submitMsg").textContent = "提交成功，谢谢分享！邀请码 " + data.code + " 已进入池子，剩余 " + data.remaining + " 次。";
+      $("submitMsg").textContent = "提交成功，谢谢分享！邀请码 " + data.code + " 已进入池子，剩余 " + data.remaining + " 次，48 小时内有效，过期前重新提交可刷新。";
       toast("提交成功，谢谢分享");
       buzz(15);
       codeInput.value = "";
       $("codeCounter").textContent = "0/6";
       loadStats();
+      loadInvalid();
     } else {
       $("submitMsg").textContent = data.error || "提交失败。";
       toast(data.error || "提交失败");
@@ -839,6 +994,9 @@ export default {
       }
       if (url.pathname === "/api/stats" && request.method === "GET") {
         return await handleStats(env);
+      }
+      if (url.pathname === "/api/invalid" && request.method === "GET") {
+        return await handleInvalidList(env);
       }
       if (url.pathname.startsWith("/api/")) {
         return json({ ok: false, error: "接口不存在或方法不正确。" }, 404);
