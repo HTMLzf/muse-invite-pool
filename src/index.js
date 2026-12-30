@@ -539,19 +539,16 @@ export function renderPage(env = {}) {
   }
   .lock-actions{display:none;margin-top:12px}
   .lock-actions.show{display:block;animation:fadeUp .3s ease}
-  .lock-row{display:flex;gap:8px}
-  .lock-row .btn{margin-top:0}
-  #usedBtn{flex:1.25}
-  #countdownBtn{flex:1;background:var(--fill);color:var(--text-3);
-    font-variant-numeric:tabular-nums;cursor:not-allowed}
-  #countdownBtn b{color:var(--text-2);font-weight:700}
+  .lock-actions .btn{margin-top:0}
   .lock-progress{height:3px;border-radius:2px;background:var(--fill);margin-top:10px;overflow:hidden}
   .lock-progress i{display:block;height:100%;border-radius:2px;background:var(--primary);
     transition:width .25s linear}
-  .fail-link{display:none;margin:10px auto 0;background:none;border:0;cursor:pointer;
-    font-size:12.5px;color:var(--text-3);font-family:inherit;padding:4px 8px}
-  .fail-link.show{display:block}
-  .fail-link:active{color:var(--danger)}
+  .countdown-pill{display:none;position:absolute;top:10px;right:10px;align-items:center;gap:4px;
+    background:rgba(51,112,255,.10);color:var(--primary);font-size:11.5px;font-weight:600;
+    padding:3px 9px;border-radius:999px;font-variant-numeric:tabular-nums}
+  .countdown-pill.show{display:inline-flex}
+  .countdown-pill::before{content:"";width:6px;height:6px;border-radius:50%;background:var(--primary);
+    animation:pulse 1.2s ease-in-out infinite}
   .msg{font-size:13px;color:var(--text-2);text-align:center;margin:12px 0 0;min-height:20px}
   .msg:empty{margin:0;min-height:0}
 
@@ -710,20 +707,17 @@ export function renderPage(env = {}) {
         <h3>领取邀请码</h3>
         <p class="desc">抽到后锁定 2 分钟，同一名额不会发给两个人；超时未兑换自动释放。</p>
         <div class="ticket" id="ticket">
+          <span class="countdown-pill" id="countdownPill">02:00 后可抽取</span>
           <div class="label">INVITE CODE</div>
           <div class="code" id="drawnCode">------</div>
           <div class="remain" id="codeRemain">点下方按钮抽取</div>
         </div>
         <button class="btn btn-primary" id="drawBtn" type="button">抽一个邀请码</button>
         <div class="lock-actions" id="lockActions">
-          <div class="lock-row">
-            <button class="btn btn-primary" id="usedBtn" type="button">码已使用，再抽一个</button>
-            <button class="btn" id="countdownBtn" type="button" disabled><b>02:00</b>&nbsp;后可抽取</button>
-          </div>
+          <button class="btn btn-primary" id="usedBtn" type="button">码已使用，再抽一个</button>
           <div class="lock-progress"><i id="lockBar" style="width:100%"></i></div>
         </div>
         <button class="btn btn-ghost" id="copyBtn" type="button" disabled style="margin-top:10px">一键复制邀请码</button>
-        <button class="fail-link" id="failLink" type="button">码失效了？点这里报告</button>
         <p class="msg" id="drawMsg"></p>
       </div>
 
@@ -966,7 +960,7 @@ function fmtCountdown(ms) {
 function renderLock() {
   const left = holdUntil - Date.now();
   if (left <= 0) { endLock(true); return; }
-  $("countdownBtn").innerHTML = "<b>" + fmtCountdown(left) + "</b>&nbsp;后可抽取";
+  $("countdownPill").textContent = fmtCountdown(left) + " 后可抽取";
   $("lockBar").style.width = Math.min(100, (left / (2 * 60 * 1000)) * 100) + "%";
 }
 
@@ -985,7 +979,7 @@ function startLock(code, token, until) {
   $("copyBtn").disabled = false;
   $("drawBtn").style.display = "none";
   $("lockActions").classList.add("show");
-  $("failLink").classList.add("show");
+  $("countdownPill").classList.add("show");
   $("usedBtn").disabled = false;
   clearInterval(lockTimer);
   renderLock();
@@ -998,7 +992,7 @@ function endLock(expired) {
   holdUntil = 0;
   try { localStorage.removeItem(LOCK_KEY); } catch {}
   $("lockActions").classList.remove("show");
-  $("failLink").classList.remove("show");
+  $("countdownPill").classList.remove("show");
   $("drawBtn").style.display = "";
   $("drawBtn").disabled = false;
   $("drawBtn").textContent = "抽一个邀请码";
@@ -1067,30 +1061,6 @@ $("usedBtn").addEventListener("click", async () => {
     toast("网络出错，请重试");
     btn.disabled = false;
     btn.textContent = "码已使用，再抽一个";
-  }
-});
-
-/* 码失效了：记录失效标记并释放锁定 */
-$("failLink").addEventListener("click", async () => {
-  if (!currentCode) return;
-  try {
-    const res = await fetch("/api/report", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ code: currentCode, result: "failed", token: currentToken }),
-    });
-    const data = await res.json();
-    if (data.ok) {
-      toast(data.status === "disabled" ? "已标记失效并移入失效列表" : "已记录失效标记，锁定已释放");
-      endLock(false);
-      $("codeRemain").textContent = "已释放，可重新抽取";
-      loadStats();
-      loadInvalid();
-    } else {
-      toast(data.error || "报告失败");
-    }
-  } catch {
-    toast("网络出错，请重试");
   }
 });
 
