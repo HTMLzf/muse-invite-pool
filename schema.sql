@@ -48,3 +48,9 @@ CREATE TABLE IF NOT EXISTS events (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_type_time ON events (type, created_at);
+
+-- 管理员配置（账号与密码哈希，一次性设置口令哈希）
+CREATE TABLE IF NOT EXISTS admin_config (
+  key   TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
