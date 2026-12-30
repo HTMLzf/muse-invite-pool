@@ -437,7 +437,7 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
-export async function hashPassword(password, saltBytes, iterations = 210000) {
+export async function hashPassword(password, saltBytes, iterations = 100000) {
   const key = await crypto.subtle.importKey(
     "raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]
   );
