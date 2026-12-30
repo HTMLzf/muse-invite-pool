@@ -8,7 +8,8 @@ CREATE TABLE IF NOT EXISTS codes (
   created_at    TEXT NOT NULL,
   last_drawn_at TEXT,
   status        TEXT NOT NULL DEFAULT 'active'
-                CHECK (status IN ('active', 'exhausted', 'disabled'))
+                CHECK (status IN ('active', 'exhausted', 'disabled', 'expired')),
+  expires_at    TEXT  -- 入池 48 小时后过期，重新提交可刷新
 );
 
 CREATE INDEX IF NOT EXISTS idx_codes_draw
