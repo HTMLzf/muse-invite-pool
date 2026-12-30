@@ -479,6 +479,8 @@ export function renderPage(env = {}) {
   .stat b{display:block;font-size:19px;font-weight:700;line-height:1.2;color:var(--primary);
     font-variant-numeric:tabular-nums}
   .stat span{font-size:11.5px;color:var(--text-3)}
+  .stat b.bump{animation:bump .35s ease}
+  @keyframes bump{40%{transform:scale(1.18)}}
   .skeleton b{color:transparent;border-radius:6px;background:var(--border);
     animation:pulse 1.2s ease-in-out infinite}
   @keyframes pulse{50%{opacity:.45}}
@@ -906,23 +908,33 @@ $("shareBtn").addEventListener("click", async () => {
 
 async function loadStats() {
   try {
-    const res = await fetch("/api/stats");
+    const res = await fetch("/api/stats", { cache: "no-store" });
     const data = await res.json();
     if (data.ok) {
-      $("statActive").textContent = data.stats.active_codes;
-      $("statRemaining").textContent = data.stats.total_remaining;
-      $("statInvalid").textContent = data.stats.invalid_codes;
-      $("statWorked").textContent = data.stats.total_worked;
+      const setStat = (id, value) => {
+        const el = $(id);
+        if (el.textContent !== String(value)) {
+          el.textContent = value;
+          el.classList.remove("bump"); void el.offsetWidth; el.classList.add("bump");
+        }
+      };
+      setStat("statActive", data.stats.active_codes);
+      setStat("statRemaining", data.stats.total_remaining);
+      setStat("statInvalid", data.stats.invalid_codes);
+      setStat("statWorked", data.stats.total_worked);
       $("invalidBadge").textContent = data.stats.invalid_codes + " 个";
     }
   } catch { /* 保持占位 */ }
   $("stats").classList.remove("skeleton");
 }
 loadStats();
+setInterval(() => {
+  if (!document.hidden) { loadStats(); loadInvalid(); }
+}, 10000);
 
 async function loadInvalid() {
   try {
-    const res = await fetch("/api/invalid");
+    const res = await fetch("/api/invalid", { cache: "no-store" });
     const data = await res.json();
     const list = $("invalidList");
     if (!data.ok || !data.invalid.length) {
