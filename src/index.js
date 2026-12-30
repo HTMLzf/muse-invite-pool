@@ -7,7 +7,7 @@ export const CODE_TTL_MS = 48 * 60 * 60 * 1000; // 邀请码在池中有效期 4
 export const SUBMIT_LIMIT = 10; // 每 IP 每小时最多提交次数
 export const REPORT_LIMIT = 30; // 每 IP 每小时最多反馈次数
 export const RATE_WINDOW_MS = 60 * 60 * 1000;
-export const HOLD_MS = 30 * 60 * 1000; // 抽码后预留 30 分钟，超时释放槽位
+export const HOLD_MS = 2 * 60 * 1000; // 抽码后锁定 2 分钟，超时释放槽位
 
 export function validateCode(code) {
   return typeof code === "string" && CODE_PATTERN.test(code);
@@ -62,12 +62,18 @@ export function pickCode(rows) {
 
 // 反馈处理：worked 时 remaining 减 1（不低于 0）；failed 累计达到
 // MAX_FAILED 后该码不再被抽到（isDrawable / SQL 条件负责排除）。
-export function applyReport(row, result) {
+export function applyReport(row, result, consumeAll = false) {
   const next = { ...row };
   if (result === "worked") {
     next.worked += 1;
-    next.remaining = Math.max(0, next.remaining - 1);
-    if (next.remaining === 0) next.status = "exhausted";
+    if (consumeAll) {
+      // 「码已使用」：此号立刻标记失效，移入失效列表，不再发放。
+      next.remaining = 0;
+      next.status = "exhausted";
+    } else {
+      next.remaining = Math.max(0, next.remaining - 1);
+      if (next.remaining === 0) next.status = "exhausted";
+    }
   } else if (result === "failed") {
     next.failed += 1;
     if (next.failed >= MAX_FAILED) next.status = "disabled";
@@ -328,7 +334,7 @@ async function handleReport(env, request) {
   if (!row) {
     return json({ ok: false, error: "池子里没有这个邀请码。" }, 404);
   }
-  const next = applyReport(row, result);
+  const next = applyReport(row, result, body.consume_all === true);
   await env.DB.prepare(
     "UPDATE codes SET remaining = ?, worked = ?, failed = ?, status = ? WHERE code = ?"
   )
@@ -531,6 +537,21 @@ export function renderPage(env = {}) {
     .btn-ok:active,.btn-ok.done{background:#17301d}
     .btn-bad:active,.btn-bad.done{background:#3d1d1d}
   }
+  .lock-actions{display:none;margin-top:12px}
+  .lock-actions.show{display:block;animation:fadeUp .3s ease}
+  .lock-row{display:flex;gap:8px}
+  .lock-row .btn{margin-top:0}
+  #usedBtn{flex:1.25}
+  #countdownBtn{flex:1;background:var(--fill);color:var(--text-3);
+    font-variant-numeric:tabular-nums;cursor:not-allowed}
+  #countdownBtn b{color:var(--text-2);font-weight:700}
+  .lock-progress{height:3px;border-radius:2px;background:var(--fill);margin-top:10px;overflow:hidden}
+  .lock-progress i{display:block;height:100%;border-radius:2px;background:var(--primary);
+    transition:width .25s linear}
+  .fail-link{display:none;margin:10px auto 0;background:none;border:0;cursor:pointer;
+    font-size:12.5px;color:var(--text-3);font-family:inherit;padding:4px 8px}
+  .fail-link.show{display:block}
+  .fail-link:active{color:var(--danger)}
   .msg{font-size:13px;color:var(--text-2);text-align:center;margin:12px 0 0;min-height:20px}
   .msg:empty{margin:0;min-height:0}
 
@@ -687,23 +708,23 @@ export function renderPage(env = {}) {
     <section class="panel active" id="panel-draw">
       <div class="card">
         <h3>领取邀请码</h3>
-        <p class="desc">抽到后为你预留 30 分钟，同一名额不会发给两个人；超时未兑换自动释放。</p>
+        <p class="desc">抽到后锁定 2 分钟，同一名额不会发给两个人；超时未兑换自动释放。</p>
         <div class="ticket" id="ticket">
           <div class="label">INVITE CODE</div>
           <div class="code" id="drawnCode">------</div>
           <div class="remain" id="codeRemain">点下方按钮抽取</div>
         </div>
         <button class="btn btn-primary" id="drawBtn" type="button">抽一个邀请码</button>
-        <button class="btn btn-ghost" id="copyBtn" type="button" disabled style="margin-top:10px">一键复制邀请码</button>
-        <p class="msg" id="drawMsg"></p>
-        <div class="feedback" id="feedback">
-          <p>兑换结果如何？反馈能帮池子把失效的码移出去</p>
-          <div class="row">
-            <button class="btn btn-ok" id="workedBtn" type="button">✓ 兑换成功</button>
-            <button class="btn btn-bad" id="failedBtn" type="button">✕ 已失效 / 用完了</button>
+        <div class="lock-actions" id="lockActions">
+          <div class="lock-row">
+            <button class="btn btn-primary" id="usedBtn" type="button">码已使用，再抽一个</button>
+            <button class="btn" id="countdownBtn" type="button" disabled><b>02:00</b>&nbsp;后可抽取</button>
           </div>
-          <p class="msg" id="reportMsg"></p>
+          <div class="lock-progress"><i id="lockBar" style="width:100%"></i></div>
         </div>
+        <button class="btn btn-ghost" id="copyBtn" type="button" disabled style="margin-top:10px">一键复制邀请码</button>
+        <button class="fail-link" id="failLink" type="button">码失效了？点这里报告</button>
+        <p class="msg" id="drawMsg"></p>
       </div>
 
       <div class="cells">
@@ -929,7 +950,66 @@ function setLoading(btn, loading, text) {
   btn.innerHTML = loading ? '<span class="spinner"></span>' + text : text;
 }
 
-$("drawBtn").addEventListener("click", async () => {
+/* 锁定状态：抽码后锁定 2 分钟，倒计时用时间戳差计算，
+   定时器只更新文案不阻塞页面；切后台/刷新后按剩余时间恢复。 */
+const LOCK_KEY = "pool_lock_v1";
+let holdUntil = 0;
+let lockTimer = null;
+
+function fmtCountdown(ms) {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const m = String(Math.floor(total / 60)).padStart(2, "0");
+  const sec = String(total % 60).padStart(2, "0");
+  return m + ":" + sec;
+}
+
+function renderLock() {
+  const left = holdUntil - Date.now();
+  if (left <= 0) { endLock(true); return; }
+  $("countdownBtn").innerHTML = "<b>" + fmtCountdown(left) + "</b>&nbsp;后可抽取";
+  $("lockBar").style.width = Math.min(100, (left / (2 * 60 * 1000)) * 100) + "%";
+}
+
+function startLock(code, token, until) {
+  currentCode = code;
+  currentToken = token || "";
+  holdUntil = until;
+  try {
+    localStorage.setItem(LOCK_KEY, JSON.stringify({ code, token: currentToken, holdUntil }));
+  } catch {}
+  $("drawnCode").textContent = code;
+  $("codeRemain").textContent = "已锁定 2 分钟，请尽快兑换 · 点「码已使用」可立即再抽";
+  const ticket = $("ticket");
+  ticket.classList.add("has-code");
+  ticket.classList.remove("pop"); void ticket.offsetWidth; ticket.classList.add("pop");
+  $("copyBtn").disabled = false;
+  $("drawBtn").style.display = "none";
+  $("lockActions").classList.add("show");
+  $("failLink").classList.add("show");
+  $("usedBtn").disabled = false;
+  clearInterval(lockTimer);
+  renderLock();
+  lockTimer = setInterval(renderLock, 250);
+}
+
+function endLock(expired) {
+  clearInterval(lockTimer);
+  lockTimer = null;
+  holdUntil = 0;
+  try { localStorage.removeItem(LOCK_KEY); } catch {}
+  $("lockActions").classList.remove("show");
+  $("failLink").classList.remove("show");
+  $("drawBtn").style.display = "";
+  $("drawBtn").disabled = false;
+  $("drawBtn").textContent = "抽一个邀请码";
+  if (expired) {
+    $("codeRemain").textContent = "锁定已结束，名额已释放，可重新抽取";
+    toast("锁定结束，可重新抽取");
+    loadStats();
+  }
+}
+
+async function drawCode() {
   const btn = $("drawBtn");
   setLoading(btn, true, "正在抽取…");
   $("drawMsg").textContent = "";
@@ -939,29 +1019,78 @@ $("drawBtn").addEventListener("click", async () => {
     if (!data.ok) {
       toast(data.error || "抽取失败");
       $("drawMsg").textContent = data.error || "抽取失败，请稍后再试。";
-      return;
+      btn.textContent = "抽一个邀请码";
+      return false;
     }
-    currentCode = data.code;
-    currentToken = data.token || "";
-    $("drawnCode").textContent = data.code;
-    $("codeRemain").textContent = "已为你预留 30 分钟，请尽快兑换 · 超时未用将释放给下一位";
-    const ticket = $("ticket");
-    ticket.classList.add("has-code");
-    ticket.classList.remove("pop"); void ticket.offsetWidth; ticket.classList.add("pop");
-    $("copyBtn").disabled = false;
-    $("feedback").classList.add("show");
-    $("workedBtn").disabled = false;
-    $("failedBtn").disabled = false;
-    $("workedBtn").classList.remove("done");
-    $("failedBtn").classList.remove("done");
-    $("reportMsg").textContent = "";
-    btn.textContent = "再抽一个";
+    startLock(data.code, data.token, Date.parse(data.hold_until) || Date.now() + 2 * 60 * 1000);
+    toast("已抽取并锁定 2 分钟，请尽快兑换");
     buzz(15);
+    loadStats();
+    return true;
   } catch {
     toast("网络出错，请重试");
+    btn.textContent = "抽一个邀请码";
+    return false;
   } finally {
     btn.disabled = false;
-    if (btn.querySelector(".spinner")) btn.textContent = currentCode ? "再抽一个" : "抽一个邀请码";
+    if (btn.querySelector(".spinner")) btn.textContent = "抽一个邀请码";
+  }
+}
+$("drawBtn").addEventListener("click", drawCode);
+
+/* 码已使用：此号立刻标记失效，立即自动抽下一个 */
+$("usedBtn").addEventListener("click", async () => {
+  if (!currentCode) return;
+  const btn = $("usedBtn");
+  btn.disabled = true;
+  btn.textContent = "处理中…";
+  try {
+    const res = await fetch("/api/report", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: currentCode, result: "worked", consume_all: true, token: currentToken }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      toast(data.error || "处理失败，请重试");
+      btn.disabled = false;
+      btn.textContent = "码已使用，再抽一个";
+      return;
+    }
+    toast("已标记失效，正在抽下一个");
+    buzz(12);
+    endLock(false);
+    loadStats();
+    loadInvalid();
+    await drawCode();
+  } catch {
+    toast("网络出错，请重试");
+    btn.disabled = false;
+    btn.textContent = "码已使用，再抽一个";
+  }
+});
+
+/* 码失效了：记录失效标记并释放锁定 */
+$("failLink").addEventListener("click", async () => {
+  if (!currentCode) return;
+  try {
+    const res = await fetch("/api/report", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ code: currentCode, result: "failed", token: currentToken }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      toast(data.status === "disabled" ? "已标记失效并移入失效列表" : "已记录失效标记，锁定已释放");
+      endLock(false);
+      $("codeRemain").textContent = "已释放，可重新抽取";
+      loadStats();
+      loadInvalid();
+    } else {
+      toast(data.error || "报告失败");
+    }
+  } catch {
+    toast("网络出错，请重试");
   }
 });
 
@@ -978,40 +1107,19 @@ $("copyBtn").addEventListener("click", async () => {
   }
 });
 
-async function report(result) {
-  if (!currentCode) return;
-  const btn = result === "worked" ? $("workedBtn") : $("failedBtn");
-  $("workedBtn").disabled = true;
-  $("failedBtn").disabled = true;
-  try {
-    const res = await fetch("/api/report", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ code: currentCode, result, token: currentToken }),
-    });
-    const data = await res.json();
-    if (data.ok) {
-      btn.classList.add("done");
-      $("reportMsg").textContent = result === "worked"
-        ? "谢谢反馈，祝使用愉快！"
-        : (data.status === "disabled"
-            ? "谢谢反馈，这个码已被标记失效并移入失效列表。"
-            : "谢谢反馈，已记录失效标记（" + data.failed + "/" + data.failed_limit + "），满 3 次自动失效。");
-      toast("反馈成功");
-      buzz(12);
-      loadStats();
-      loadInvalid();
-    } else {
-      $("reportMsg").textContent = data.error || "反馈失败。";
-      $("workedBtn").disabled = false;
-      $("failedBtn").disabled = false;
-    }
-  } catch {
-    $("reportMsg").textContent = "网络出错，请重试。";
-    $("workedBtn").disabled = false;
-    $("failedBtn").disabled = false;
+/* 刷新恢复锁定状态 */
+try {
+  const saved = JSON.parse(localStorage.getItem(LOCK_KEY) || "null");
+  if (saved && saved.code && saved.holdUntil > Date.now()) {
+    startLock(saved.code, saved.token, saved.holdUntil);
+  } else if (saved) {
+    localStorage.removeItem(LOCK_KEY);
   }
-}
+} catch {}
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && holdUntil) renderLock();
+});
+
 $("reportInput").addEventListener("input", (e) => {
   e.target.value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
 });
@@ -1046,8 +1154,6 @@ $("reportCodeBtn").addEventListener("click", async () => {
     btn.disabled = false;
   }
 });
-$("workedBtn").addEventListener("click", () => report("worked"));
-$("failedBtn").addEventListener("click", () => report("failed"));
 
 /* 分享表单：自动大写 + 计数 + 步进器 */
 const codeInput = $("codeInput");
