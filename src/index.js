@@ -7,6 +7,7 @@ export const CODE_TTL_MS = 48 * 60 * 60 * 1000; // 邀请码在池中有效期 4
 export const SUBMIT_LIMIT = 10; // 每 IP 每小时最多提交次数
 export const REPORT_LIMIT = 30; // 每 IP 每小时最多反馈次数
 export const RATE_WINDOW_MS = 60 * 60 * 1000;
+export const HOLD_MS = 30 * 60 * 1000; // 抽码后预留 30 分钟，超时释放槽位
 
 export function validateCode(code) {
   return typeof code === "string" && CODE_PATTERN.test(code);
@@ -92,6 +93,12 @@ export async function hashIp(ip, salt = "") {
     .join("");
 }
 
+function newToken() {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -149,14 +156,58 @@ async function sweepExpired(env) {
   )
     .bind(nowIso)
     .run();
+  // 预留超时未兑换：释放槽位，码回到可抽状态。
+  await env.DB.prepare(
+    "UPDATE reservations SET status = 'expired' WHERE status = 'active' AND expires_at <= ?"
+  )
+    .bind(nowIso)
+    .run();
 }
 
-async function handleDraw(env) {
+async function handleDraw(env, request) {
   await sweepExpired(env);
+  const ip = request.headers.get("cf-connecting-ip") || "unknown";
+  const ipHash = await hashIp(ip, env.IP_HASH_SALT || "");
+  const nowIso = new Date().toISOString();
+  const holdUntil = new Date(Date.now() + HOLD_MS).toISOString();
+  const token = newToken();
+  const tokenHash = await hashIp(token, env.IP_HASH_SALT || "");
+
+  // 同一 IP 已有未过期的预留：返回同一个码并续期，避免反复抽占多个槽位。
+  const existing = await env.DB.prepare(
+    `SELECT r.code AS code, c.remaining AS remaining, c.expires_at AS expires_at
+     FROM reservations r JOIN codes c ON c.code = r.code
+     WHERE r.ip_hash = ? AND r.status = 'active' AND r.expires_at > ?
+       AND c.status = 'active' AND c.remaining > 0
+     ORDER BY r.created_at DESC LIMIT 1`
+  )
+    .bind(ipHash, nowIso)
+    .first();
+  if (existing) {
+    await env.DB.prepare(
+      "UPDATE reservations SET token_hash = ?, expires_at = ? WHERE ip_hash = ? AND code = ? AND status = 'active'"
+    )
+      .bind(tokenHash, holdUntil, ipHash, existing.code)
+      .run();
+    return json({
+      ok: true,
+      code: existing.code,
+      remaining: existing.remaining,
+      expires_at: existing.expires_at || null,
+      token,
+      hold_until: holdUntil,
+      reused: true,
+    });
+  }
+
+  // 只抽还有空闲槽位的码：剩余次数 - 正在被预留的次数 > 0。
+  // 这样一个剩 3 次的码最多同时被 3 个人预留，不会超发。
   const row = await env.DB.prepare(
-    `SELECT code, remaining, claimed, worked, failed, created_at, last_drawn_at, status, expires_at
+    `SELECT code, remaining, claimed, worked, failed, created_at, last_drawn_at, status, expires_at,
+       (SELECT COUNT(*) FROM reservations r WHERE r.code = codes.code AND r.status = 'active') AS reserved
      FROM codes
-     WHERE status = 'active' AND remaining > 0 AND failed < ?
+     WHERE status = 'active' AND failed < ?
+       AND remaining > (SELECT COUNT(*) FROM reservations r WHERE r.code = codes.code AND r.status = 'active')
      ORDER BY claimed ASC, COALESCE(last_drawn_at, '') ASC, created_at ASC
      LIMIT 1`
   )
@@ -164,11 +215,15 @@ async function handleDraw(env) {
     .first();
   if (!row) {
     return json(
-      { ok: false, error: "池子里暂时没有可用邀请码，请稍后再来，或分享你的邀请码。" },
+      { ok: false, error: "池子里的邀请码都被预留或领完了，请稍后再来，或分享你的邀请码。" },
       404
     );
   }
-  const nowIso = new Date().toISOString();
+  await env.DB.prepare(
+    "INSERT INTO reservations (token_hash, code, ip_hash, created_at, expires_at, status) VALUES (?, ?, ?, ?, ?, 'active')"
+  )
+    .bind(tokenHash, row.code, ipHash, nowIso, holdUntil)
+    .run();
   await env.DB.prepare(
     "UPDATE codes SET claimed = claimed + 1, last_drawn_at = ? WHERE code = ?"
   )
@@ -180,6 +235,8 @@ async function handleDraw(env) {
     remaining: row.remaining,
     claimed: row.claimed + 1,
     expires_at: row.expires_at || null,
+    token,
+    hold_until: holdUntil,
   });
 }
 
@@ -277,6 +334,15 @@ async function handleReport(env, request) {
   )
     .bind(next.remaining, next.worked, next.failed, next.status, code)
     .run();
+  // 带预留凭证反馈：成功则消费槽位，失败则释放槽位给下一个人。
+  if (typeof body.token === "string" && body.token) {
+    const tokenHash = await hashIp(body.token, env.IP_HASH_SALT || "");
+    await env.DB.prepare(
+      "UPDATE reservations SET status = ? WHERE token_hash = ? AND code = ? AND status = 'active'"
+    )
+      .bind(result === "worked" ? "consumed" : "released", tokenHash, code)
+      .run();
+  }
   return json({
     ok: true,
     code,
@@ -297,7 +363,8 @@ async function handleStats(env) {
        COALESCE(SUM(CASE WHEN status = 'active' AND remaining > 0 AND failed < ? THEN 1 ELSE 0 END), 0) AS active_codes,
        COALESCE(SUM(CASE WHEN status IN ('expired', 'disabled', 'exhausted') THEN 1 ELSE 0 END), 0) AS invalid_codes,
        COALESCE(SUM(CASE WHEN status = 'expired' THEN 1 ELSE 0 END), 0) AS expired_codes,
-       COALESCE(SUM(CASE WHEN status = 'active' THEN remaining ELSE 0 END), 0) AS total_remaining,
+       COALESCE(SUM(CASE WHEN status = 'active' THEN MAX(remaining - (SELECT COUNT(*) FROM reservations r WHERE r.code = codes.code AND r.status = 'active'), 0) ELSE 0 END), 0) AS total_remaining,
+       COALESCE((SELECT COUNT(*) FROM reservations WHERE status = 'active'), 0) AS total_reserved,
        COALESCE(SUM(claimed), 0) AS total_claimed,
        COALESCE(SUM(worked), 0) AS total_worked,
        COALESCE(SUM(failed), 0) AS total_failed
@@ -620,7 +687,7 @@ export function renderPage(env = {}) {
     <section class="panel active" id="panel-draw">
       <div class="card">
         <h3>领取邀请码</h3>
-        <p class="desc">优先发放被领取次数最少的码，轮换发放，先到先得。</p>
+        <p class="desc">抽到后为你预留 30 分钟，同一名额不会发给两个人；超时未兑换自动释放。</p>
         <div class="ticket" id="ticket">
           <div class="label">INVITE CODE</div>
           <div class="code" id="drawnCode">------</div>
@@ -765,6 +832,7 @@ export function renderPage(env = {}) {
 
 <script>
 let currentCode = "";
+let currentToken = "";
 const $ = (id) => document.getElementById(id);
 const buzz = (ms) => { try { navigator.vibrate && navigator.vibrate(ms); } catch {} };
 
@@ -874,11 +942,9 @@ $("drawBtn").addEventListener("click", async () => {
       return;
     }
     currentCode = data.code;
+    currentToken = data.token || "";
     $("drawnCode").textContent = data.code;
-    const exp = data.expires_at ? new Date(data.expires_at) : null;
-    $("codeRemain").textContent = "还可使用 " + data.remaining + " 次" +
-      (exp ? " · 池中有效期至 " + exp.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "") +
-      " · 先保存，48 小时内兑换";
+    $("codeRemain").textContent = "已为你预留 30 分钟，请尽快兑换 · 超时未用将释放给下一位";
     const ticket = $("ticket");
     ticket.classList.add("has-code");
     ticket.classList.remove("pop"); void ticket.offsetWidth; ticket.classList.add("pop");
@@ -921,7 +987,7 @@ async function report(result) {
     const res = await fetch("/api/report", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ code: currentCode, result }),
+      body: JSON.stringify({ code: currentCode, result, token: currentToken }),
     });
     const data = await res.json();
     if (data.ok) {
@@ -1065,7 +1131,7 @@ export default {
         });
       }
       if (url.pathname === "/api/draw" && request.method === "GET") {
-        return await handleDraw(env);
+        return await handleDraw(env, request);
       }
       if (url.pathname === "/api/submit" && request.method === "POST") {
         return await handleSubmit(env, request);
