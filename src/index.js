@@ -521,8 +521,63 @@ async function logEvent(env, type) {
   }
 }
 
+async function getAdminConfig(env) {
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT key, value FROM admin_config WHERE key IN ('username','password_hash','setup_token_hash','setup_expires_at')"
+    ).all();
+    const map = {};
+    for (const r of results || []) map[r.key] = r.value;
+    return map;
+  } catch {
+    return {};
+  }
+}
+
+async function sha256Hex(text) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function handleAdminSetup(env, request) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return json({ ok: false, error: "请求格式不正确。" }, 400);
+  }
+  const username = typeof body.username === "string" ? body.username.trim() : "";
+  const password = typeof body.password === "string" ? body.password : "";
+  const token = typeof body.token === "string" ? body.token.trim() : "";
+  if (!/^[A-Za-z0-9_-]{3,32}$/.test(username)) {
+    return json({ ok: false, error: "账号需为 3-32 位字母、数字、下划线或连字符。" }, 400);
+  }
+  if (password.length < 12) {
+    return json({ ok: false, error: "密码至少 12 位，建议用密码管理器生成。" }, 400);
+  }
+  const config = await getAdminConfig(env);
+  if (!config.setup_token_hash || Date.parse(config.setup_expires_at || "") < Date.now()) {
+    return json({ ok: false, error: "设置链接已过期或已使用，请让站长重新生成。" }, 403);
+  }
+  const tokenHash = await sha256Hex(token);
+  if (!timingSafeEqual(new TextEncoder().encode(tokenHash), new TextEncoder().encode(config.setup_token_hash))) {
+    return json({ ok: false, error: "设置口令不正确。" }, 403);
+  }
+  const passwordHash = await hashPassword(password, crypto.getRandomValues(new Uint8Array(16)));
+  await env.DB.batch([
+    env.DB.prepare("INSERT INTO admin_config (key, value) VALUES ('username', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(username),
+    env.DB.prepare("INSERT INTO admin_config (key, value) VALUES ('password_hash', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(passwordHash),
+    env.DB.prepare("DELETE FROM admin_config WHERE key IN ('setup_token_hash','setup_expires_at')"),
+  ]);
+  await logEvent(env, "admin_setup");
+  return json({ ok: true });
+}
+
 async function handleAdminLogin(env, request) {
-  if (!env.ADMIN_USERNAME || !env.ADMIN_PASSWORD_HASH || !env.ADMIN_SESSION_SECRET) {
+  const config = await getAdminConfig(env);
+  const adminUsername = config.username || env.ADMIN_USERNAME;
+  const adminPasswordHash = config.password_hash || env.ADMIN_PASSWORD_HASH;
+  if (!adminUsername || !adminPasswordHash || !env.ADMIN_SESSION_SECRET) {
     return json({ ok: false, error: "管理员未配置。" }, 503);
   }
   let body;
@@ -544,10 +599,10 @@ async function handleAdminLogin(env, request) {
   const usernameOk = typeof body.username === "string" &&
     timingSafeEqual(
       new TextEncoder().encode(body.username),
-      new TextEncoder().encode(env.ADMIN_USERNAME)
+      new TextEncoder().encode(adminUsername)
     );
   const passwordOk = typeof body.password === "string" &&
-    (await verifyPassword(body.password, env.ADMIN_PASSWORD_HASH));
+    (await verifyPassword(body.password, adminPasswordHash));
   if (!usernameOk || !passwordOk) {
     await env.DB.prepare(
       `INSERT INTO rate_limits (ip_hash, action, count, reset_at) VALUES (?, ?, ?, ?)
@@ -695,6 +750,24 @@ export function renderAdminPage() {
       <p class="msg" id="loginMsg"></p>
     </form>
     <p class="small">仅站长可见。登录失败 5 次将锁定 15 分钟，会话 12 小时过期。</p>
+    <p class="small" style="text-align:center"><a href="#" id="showSetup" style="color:var(--primary);text-decoration:none">首次设置 / 重置管理员账号</a></p>
+  </div>
+
+  <div class="card hidden" id="setupCard">
+    <h3>设置管理员账号</h3>
+    <form id="setupForm">
+      <label for="setupToken">一次性设置口令（向站长助手索取，1 小时内有效）</label>
+      <input id="setupToken" autocomplete="off" required>
+      <label for="setupUsername">账号</label>
+      <input id="setupUsername" autocomplete="username" required>
+      <label for="setupPassword">密码（至少 12 位）</label>
+      <input id="setupPassword" type="password" autocomplete="new-password" required>
+      <label for="setupPassword2">再输一次密码</label>
+      <input id="setupPassword2" type="password" autocomplete="new-password" required>
+      <button class="btn" type="submit" id="setupBtn">保存并生效</button>
+      <p class="msg" id="setupMsg"></p>
+    </form>
+    <p class="small">密码只以哈希形式存入数据库，设置口令用后立即失效。</p>
   </div>
 
   <div id="dash" class="hidden">
@@ -795,6 +868,45 @@ $("loginForm").addEventListener("submit", async (e) => {
     $("loginMsg").textContent = "网络出错，请重试。";
   } finally {
     $("loginBtn").disabled = false;
+  }
+});
+$("showSetup").addEventListener("click", (e) => {
+  e.preventDefault();
+  $("loginCard").classList.add("hidden");
+  $("setupCard").classList.remove("hidden");
+});
+$("setupForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if ($("setupPassword").value !== $("setupPassword2").value) {
+    $("setupMsg").textContent = "两次输入的密码不一致。";
+    return;
+  }
+  $("setupBtn").disabled = true;
+  $("setupMsg").textContent = "";
+  try {
+    const res = await fetch("/api/admin/setup", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        token: $("setupToken").value.trim(),
+        username: $("setupUsername").value.trim(),
+        password: $("setupPassword").value,
+      }),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      $("setupCard").classList.add("hidden");
+      $("loginCard").classList.remove("hidden");
+      $("username").value = $("setupUsername").value.trim();
+      $("loginMsg").style.color = "#1f9d3a";
+      $("loginMsg").textContent = "设置成功，用新账号密码登录。";
+    } else {
+      $("setupMsg").textContent = data.error || "设置失败。";
+    }
+  } catch {
+    $("setupMsg").textContent = "网络出错，请重试。";
+  } finally {
+    $("setupBtn").disabled = false;
   }
 });
 $("logoutBtn").addEventListener("click", async () => {
@@ -1639,6 +1751,9 @@ export default {
             "referrer-policy": "no-referrer",
           },
         });
+      }
+      if (url.pathname === "/api/admin/setup" && request.method === "POST") {
+        return await handleAdminSetup(env, request);
       }
       if (url.pathname === "/api/admin/login" && request.method === "POST") {
         return await handleAdminLogin(env, request);
